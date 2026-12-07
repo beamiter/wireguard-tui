@@ -1,6 +1,12 @@
 use crate::commands::CommandExecutor;
-use crate::config::{validate_endpoint, ConfigDetails, ConfigManager};
+use crate::config::{
+    parse_cidr_list_input, validate_endpoint, AppConfig, ConfigDetails, ConfigManager, ProxyConfig,
+    ProxyMode,
+};
 use crate::download::{ConfigDownloader, ImportReport};
+use crate::proxy::{
+    ApplyRoutingReport, ChinaIpDatabase, ChinaIpSummary, ProxyRouter, RoutingRuntimeState,
+};
 use crate::vpn::{VpnManager, VpnStatus};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -13,6 +19,72 @@ const STATUS_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const DETAILS_DEBOUNCE: Duration = Duration::from_millis(120);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const MAX_ENDPOINT_INPUT_BYTES: usize = 512;
+const MAX_CIDR_INPUT_BYTES: usize = 16 * 1024;
+pub const PROXY_SETTINGS_ITEMS: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidrListField {
+    DirectCidrs,
+    ProxyCidrs,
+}
+
+impl CidrListField {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::DirectCidrs => "Edit Custom Direct CIDRs",
+            Self::ProxyCidrs => "Edit Custom Proxy CIDRs",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::DirectCidrs => "Comma-separated IPs/CIDRs that always bypass WireGuard (direct).",
+            Self::ProxyCidrs => {
+                "Comma-separated IPs/CIDRs forced through WireGuard (overrides bypass)."
+            }
+        }
+    }
+}
+
+pub struct CidrListEditor {
+    pub field: CidrListField,
+    pub value: String,
+    /// Byte offset: CIDR input is restricted to printable ASCII.
+    pub cursor: usize,
+}
+
+impl CidrListEditor {
+    pub fn new(field: CidrListField, existing: &[String]) -> Self {
+        let value = existing.join(", ");
+        Self {
+            field,
+            cursor: value.len(),
+            value,
+        }
+    }
+
+    pub fn insert(&mut self, character: char) {
+        if (character.is_ascii_graphic() || character == ' ')
+            && self.value.len() < MAX_CIDR_INPUT_BYTES
+        {
+            self.value.insert(self.cursor, character);
+            self.cursor += 1;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.value.remove(self.cursor);
+        }
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor < self.value.len() {
+            self.value.remove(self.cursor);
+        }
+    }
+}
 
 pub struct EndpointEditor {
     pub server: String,
@@ -64,6 +136,7 @@ pub enum Screen {
     Download,
     Import,
     Status,
+    Proxy,
     Help,
 }
 
@@ -129,15 +202,19 @@ enum OperationOutput {
         status: VpnStatus,
         status_error: Option<String>,
         active_interfaces: Vec<String>,
+        routing_report: ApplyRoutingReport,
+        routing_runtime: RoutingRuntimeState,
     },
     Disconnected {
         server: String,
         active_interfaces: Vec<String>,
+        routing_runtime: RoutingRuntimeState,
     },
     Deleted {
         server: String,
         servers: std::result::Result<Vec<String>, String>,
         active_interfaces: Option<Vec<String>>,
+        routing_runtime: Option<RoutingRuntimeState>,
     },
     Imported {
         report: ImportReport,
@@ -152,10 +229,21 @@ enum OperationOutput {
         server: String,
         details: ConfigDetails,
     },
+    ProxyApplied {
+        server: String,
+        report: ApplyRoutingReport,
+        routing_runtime: RoutingRuntimeState,
+    },
+    ChinaIpUpdated {
+        summary: ChinaIpSummary,
+        report: Option<ApplyRoutingReport>,
+        routing_runtime: RoutingRuntimeState,
+    },
     Status {
         server: String,
         status: VpnStatus,
         ip: Option<String>,
+        routing_runtime: RoutingRuntimeState,
     },
 }
 
@@ -171,6 +259,7 @@ struct StatusSnapshot {
     managed_server: Option<String>,
     status: Option<VpnStatus>,
     status_error: Option<String>,
+    routing_runtime: RoutingRuntimeState,
 }
 
 struct DetailsTask {
@@ -201,6 +290,13 @@ pub struct App {
     pub status_scroll: u16,
     pub pending_delete: Option<String>,
     pub endpoint_editor: Option<EndpointEditor>,
+    pub cidr_editor: Option<CidrListEditor>,
+    pub proxy_config: ProxyConfig,
+    pub routing_runtime: RoutingRuntimeState,
+    pub last_routing_report: Option<ApplyRoutingReport>,
+    pub china_ip_summary: ChinaIpSummary,
+    pub proxy_selected: usize,
+    pub proxy_dirty: bool,
     pub spinner_frame: usize,
     pub config_manager: ConfigManager,
     pub downloader: ConfigDownloader,
@@ -216,7 +312,8 @@ pub struct App {
 impl App {
     pub async fn new() -> Result<Self> {
         let config_manager = ConfigManager::new()?;
-        config_manager.load_config()?;
+        let app_config = config_manager.load_config()?;
+        let china_ip_summary = ChinaIpDatabase::load_summary(config_manager.get_config_dir());
 
         let (mut servers, list_error) = match config_manager.list_configs() {
             Ok(servers) => (servers, None),
@@ -224,7 +321,10 @@ impl App {
         };
         servers.sort_by_key(|name| name.to_ascii_lowercase());
 
-        let (connection, status, status_error) = Self::initial_connection(&servers).await;
+        let ((connection, status, status_error), routing_runtime) = tokio::join!(
+            Self::initial_connection(&servers),
+            ProxyRouter::inspect_runtime_state()
+        );
         let status_stale = status_error.is_some();
 
         let initial_message = if !CommandExecutor::check_wireguard_installed().unwrap_or(false) {
@@ -260,6 +360,13 @@ impl App {
             status_scroll: 0,
             pending_delete: None,
             endpoint_editor: None,
+            cidr_editor: None,
+            proxy_config: app_config.proxy,
+            routing_runtime,
+            last_routing_report: None,
+            china_ip_summary,
+            proxy_selected: 0,
+            proxy_dirty: false,
             spinner_frame: 0,
             config_manager,
             downloader: ConfigDownloader::new(),
@@ -462,6 +569,8 @@ impl App {
 
         let task_server = server.clone();
         let config_manager = self.config_manager.clone();
+        let config_dir = self.config_manager.get_config_dir().to_path_buf();
+        let proxy_config = self.proxy_config.clone();
         let validation_server = task_server.clone();
         let validation_previous = previous.clone();
         let task = tokio::spawn(async move {
@@ -500,78 +609,108 @@ impl App {
 
             if let Some(previous_server) = previous.as_deref() {
                 if previous_server != task_server {
+                    ProxyRouter::teardown()
+                        .await
+                        .context("failed to clear split-routing rules before switching")?;
                     VpnManager::disconnect(previous_server)
                         .await
                         .with_context(|| format!("failed to disconnect {previous_server}"))?;
                 }
             }
 
-            if let Err(connect_error) = VpnManager::connect(&task_server).await {
-                // A killed or failed `wg-quick up` can leave a partially configured interface.
-                // Never restore the previous tunnel until the target is confirmed absent.
-                let cleanup_result = async {
-                    let active = VpnManager::get_active_connections()
-                        .await
-                        .context("unable to determine whether the failed target is still active")?;
-                    if active.iter().any(|name| name == &task_server) {
-                        VpnManager::disconnect(&task_server)
-                            .await
-                            .context("failed to clean the partially connected target")?;
-                        let remaining = VpnManager::get_active_connections()
-                            .await
-                            .context("unable to verify target cleanup")?;
-                        if remaining.iter().any(|name| name == &task_server) {
-                            anyhow::bail!("target remained active after cleanup");
+            let connect_and_route = async {
+                VpnManager::connect(&task_server).await?;
+                ProxyRouter::apply(&task_server, &proxy_config, &config_dir)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to apply {} routing rules",
+                            proxy_config.mode.short_label()
+                        )
+                    })
+            }
+            .await;
+
+            let routing_report = match connect_and_route {
+                Ok(report) => report,
+                Err(connect_error) => {
+                    // A killed or failed `wg-quick up` or route setup can leave partial state.
+                    // Never restore the previous tunnel until the target is confirmed absent.
+                    let cleanup_result = async {
+                        let _ = ProxyRouter::teardown().await;
+                        let active = VpnManager::get_active_connections().await.context(
+                            "unable to determine whether the failed target is still active",
+                        )?;
+                        if active.iter().any(|name| name == &task_server) {
+                            VpnManager::disconnect(&task_server)
+                                .await
+                                .context("failed to clean the partially connected target")?;
+                            let remaining = VpnManager::get_active_connections()
+                                .await
+                                .context("unable to verify target cleanup")?;
+                            if remaining.iter().any(|name| name == &task_server) {
+                                anyhow::bail!("target remained active after cleanup");
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    }
+                    .await;
+
+                    if let Err(cleanup_error) = cleanup_result {
+                        return Err(connect_error).context(format!(
+                            "failed to connect {task_server}; target state is uncertain and the previous interface was not restored: {cleanup_error:#}"
+                        ));
+                    }
+
+                    if let Some(previous_server) = previous.as_deref() {
+                        if previous_server != task_server {
+                            let rollback = VpnManager::connect(previous_server).await;
+                            return match rollback {
+                                Ok(_) => {
+                                    let _ = ProxyRouter::apply(
+                                        previous_server,
+                                        &proxy_config,
+                                        &config_dir,
+                                    )
+                                    .await;
+                                    let active = VpnManager::get_active_connections().await;
+                                    match active {
+                                        Ok(active)
+                                            if active.iter().any(|name| name == previous_server)
+                                                && !active.iter().any(|name| name == &task_server) =>
+                                        {
+                                            Err(connect_error).context(format!(
+                                                "failed to connect {task_server}; restored {previous_server}"
+                                            ))
+                                        }
+                                        Ok(active) => Err(connect_error).context(format!(
+                                            "failed to connect {task_server}; rollback returned success but active interfaces are: {}",
+                                            active.join(", ")
+                                        )),
+                                        Err(error) => Err(connect_error).context(format!(
+                                            "failed to connect {task_server}; rollback returned success but verification failed: {error}"
+                                        )),
+                                    }
+                                }
+                                Err(rollback_error) => Err(connect_error).context(format!(
+                                    "failed to connect {task_server}; rollback to {previous_server} also failed: {rollback_error}"
+                                )),
+                            };
                         }
                     }
-                    Ok::<(), anyhow::Error>(())
+                    return Err(connect_error);
                 }
-                .await;
+            };
 
-                if let Err(cleanup_error) = cleanup_result {
-                    return Err(connect_error).context(format!(
-                        "failed to connect {task_server}; target state is uncertain and the previous interface was not restored: {cleanup_error:#}"
-                    ));
-                }
+            let (active_result, status_result, routing_runtime) = tokio::join!(
+                VpnManager::get_active_connections(),
+                VpnManager::get_status(&task_server),
+                ProxyRouter::inspect_runtime_state()
+            );
+            let active_interfaces =
+                active_result.context("unable to verify active interfaces after connecting")?;
 
-                if let Some(previous_server) = previous.as_deref() {
-                    if previous_server != task_server {
-                        let rollback = VpnManager::connect(previous_server).await;
-                        return match rollback {
-                            Ok(_) => {
-                                let active = VpnManager::get_active_connections().await;
-                                match active {
-                                    Ok(active)
-                                        if active.iter().any(|name| name == previous_server)
-                                            && !active.iter().any(|name| name == &task_server) =>
-                                    {
-                                        Err(connect_error).context(format!(
-                                            "failed to connect {task_server}; restored {previous_server}"
-                                        ))
-                                    }
-                                    Ok(active) => Err(connect_error).context(format!(
-                                        "failed to connect {task_server}; rollback returned success but active interfaces are: {}",
-                                        active.join(", ")
-                                    )),
-                                    Err(error) => Err(connect_error).context(format!(
-                                        "failed to connect {task_server}; rollback returned success but verification failed: {error}"
-                                    )),
-                                }
-                            }
-                            Err(rollback_error) => Err(connect_error).context(format!(
-                                "failed to connect {task_server}; rollback to {previous_server} also failed: {rollback_error}"
-                            )),
-                        };
-                    }
-                }
-                return Err(connect_error);
-            }
-
-            let active_interfaces = VpnManager::get_active_connections()
-                .await
-                .context("unable to verify active interfaces after connecting")?;
-
-            let (status, status_error) = match VpnManager::get_status(&task_server).await {
+            let (status, status_error) = match status_result {
                 Ok(status) => (status, None),
                 Err(error) => (
                     VpnStatus {
@@ -586,11 +725,16 @@ impl App {
                 status,
                 status_error,
                 active_interfaces,
+                routing_report,
+                routing_runtime,
             })
         });
 
         self.pending_operation = Some(PendingOperation {
-            label: format!("Connecting to {server}"),
+            label: format!(
+                "Connecting to {server} ({})",
+                self.proxy_config.mode.short_label()
+            ),
             connection_may_change: true,
             fallback,
             task,
@@ -609,13 +753,20 @@ impl App {
                 .await
                 .context("configuration validator stopped unexpectedly")?
                 .with_context(|| format!("refusing unsafe configuration {task_server}"))?;
-            VpnManager::disconnect(&task_server).await?;
-            let active_interfaces = VpnManager::get_active_connections()
+            ProxyRouter::teardown()
                 .await
-                .context("unable to verify active interfaces after disconnecting")?;
+                .context("failed to clear split-routing rules before disconnecting")?;
+            VpnManager::disconnect(&task_server).await?;
+            let (active_result, routing_runtime) = tokio::join!(
+                VpnManager::get_active_connections(),
+                ProxyRouter::inspect_runtime_state()
+            );
+            let active_interfaces =
+                active_result.context("unable to verify active interfaces after disconnecting")?;
             Ok(OperationOutput::Disconnected {
                 server: task_server,
                 active_interfaces,
+                routing_runtime,
             })
         });
 
@@ -858,7 +1009,7 @@ impl App {
         let validation_manager = config_manager.clone();
         let validation_server = task_server.clone();
         let task = tokio::spawn(async move {
-            let active_interfaces = if was_active {
+            let (active_interfaces, routing_runtime) = if was_active {
                 tokio::task::spawn_blocking(move || {
                     validation_manager.validate_config(&validation_server)
                 })
@@ -867,16 +1018,25 @@ impl App {
                 .with_context(|| {
                     format!("refusing to run hooks while disconnecting unsafe config {task_server}")
                 })?;
+                ProxyRouter::teardown()
+                    .await
+                    .context("failed to clear split-routing rules before disconnecting")?;
                 VpnManager::disconnect(&task_server).await.context(
                     "refusing to delete an active config that could not be disconnected",
                 )?;
-                Some(
-                    VpnManager::get_active_connections()
-                        .await
-                        .context("unable to verify active interfaces after disconnecting")?,
+                let (active_result, runtime) = tokio::join!(
+                    VpnManager::get_active_connections(),
+                    ProxyRouter::inspect_runtime_state()
+                );
+                (
+                    Some(
+                        active_result
+                            .context("unable to verify active interfaces after disconnecting")?,
+                    ),
+                    Some(runtime),
                 )
             } else {
-                None
+                (None, None)
             };
             tokio::task::spawn_blocking(move || {
                 CommandExecutor::remove_config(&target)?;
@@ -887,6 +1047,7 @@ impl App {
                     server: task_server,
                     servers,
                     active_interfaces,
+                    routing_runtime,
                 })
             })
             .await
@@ -920,15 +1081,17 @@ impl App {
         self.cancel_status_refresh();
         let fallback = self.connection.clone();
         let task = tokio::spawn(async move {
-            let (status_result, ip_result) = tokio::join!(
+            let (status_result, ip_result, routing_runtime) = tokio::join!(
                 VpnManager::get_status(&server),
-                VpnManager::get_current_ip()
+                VpnManager::get_current_ip(),
+                ProxyRouter::inspect_runtime_state()
             );
             let status = status_result?;
             Ok(OperationOutput::Status {
                 server,
                 status,
                 ip: ip_result.ok(),
+                routing_runtime,
             })
         });
         self.pending_operation = Some(PendingOperation {
@@ -960,6 +1123,228 @@ impl App {
             task,
         });
         self.last_status_poll = None;
+    }
+
+    pub fn show_proxy(&mut self) {
+        self.current_screen = Screen::Proxy;
+        self.proxy_selected = self.proxy_selected.min(PROXY_SETTINGS_ITEMS - 1);
+        self.china_ip_summary = ChinaIpDatabase::load_summary(self.config_manager.get_config_dir());
+    }
+
+    pub fn handle_proxy_up(&mut self) {
+        self.proxy_selected = self.proxy_selected.saturating_sub(1);
+    }
+
+    pub fn handle_proxy_down(&mut self) {
+        self.proxy_selected = self
+            .proxy_selected
+            .saturating_add(1)
+            .min(PROXY_SETTINGS_ITEMS - 1);
+    }
+
+    pub fn handle_proxy_step(&mut self, forward: bool) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+        match self.proxy_selected {
+            0 => {
+                self.proxy_config.mode = if forward {
+                    self.proxy_config.mode.next()
+                } else {
+                    self.proxy_config.mode.prev()
+                };
+                self.persist_proxy_config("Proxy mode updated");
+            }
+            1 => {
+                self.proxy_config.bypass_ipv6 = !self.proxy_config.bypass_ipv6;
+                self.persist_proxy_config("China IPv6 bypass updated");
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_proxy_activate(&mut self) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+        match self.proxy_selected {
+            0 => self.handle_proxy_step(true),
+            1 => self.handle_proxy_step(true),
+            2 => {
+                self.cidr_editor = Some(CidrListEditor::new(
+                    CidrListField::DirectCidrs,
+                    &self.proxy_config.direct_cidrs,
+                ));
+                self.dismiss_message();
+            }
+            3 => {
+                self.cidr_editor = Some(CidrListEditor::new(
+                    CidrListField::ProxyCidrs,
+                    &self.proxy_config.proxy_cidrs,
+                ));
+                self.dismiss_message();
+            }
+            4 => self.update_china_ip_list(),
+            _ => {}
+        }
+    }
+
+    pub fn cancel_cidr_editor(&mut self) {
+        self.cidr_editor = None;
+        self.set_info("CIDR edit cancelled");
+    }
+
+    pub fn save_cidr_editor(&mut self) {
+        let Some(editor) = self.cidr_editor.as_ref() else {
+            return;
+        };
+        let parsed = match parse_cidr_list_input(&editor.value) {
+            Ok(cidrs) => cidrs,
+            Err(error) => {
+                self.set_error(format!("Invalid CIDR list: {error:#}"));
+                return;
+            }
+        };
+        let field = editor.field;
+        match field {
+            CidrListField::DirectCidrs => self.proxy_config.direct_cidrs = parsed,
+            CidrListField::ProxyCidrs => self.proxy_config.proxy_cidrs = parsed,
+        }
+        self.cidr_editor = None;
+        self.persist_proxy_config(match field {
+            CidrListField::DirectCidrs => "Custom direct CIDRs saved",
+            CidrListField::ProxyCidrs => "Custom proxy CIDRs saved",
+        });
+    }
+
+    pub fn apply_proxy_live(&mut self) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+        let Some(server) = self.connection.server().map(str::to_owned) else {
+            self.set_info("Settings are saved and will apply automatically on the next connection");
+            return;
+        };
+        if !self.connection.is_up() {
+            self.set_info("Wait for the connection to settle before applying routing rules");
+            return;
+        }
+
+        self.cancel_status_refresh();
+        let fallback = self.connection.clone();
+        let proxy_config = self.proxy_config.clone();
+        let config_dir = self.config_manager.get_config_dir().to_path_buf();
+        let task_server = server.clone();
+        let task = tokio::spawn(async move {
+            let report = ProxyRouter::apply(&task_server, &proxy_config, &config_dir).await?;
+            let routing_runtime = ProxyRouter::inspect_runtime_state().await;
+            Ok(OperationOutput::ProxyApplied {
+                server: task_server,
+                report,
+                routing_runtime,
+            })
+        });
+
+        self.pending_operation = Some(PendingOperation {
+            label: format!(
+                "Applying {} routing to {server}",
+                self.proxy_config.mode.short_label()
+            ),
+            connection_may_change: false,
+            fallback,
+            task,
+        });
+    }
+
+    pub fn update_china_ip_list(&mut self) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+
+        self.cancel_status_refresh();
+        let fallback = self.connection.clone();
+        let config_dir = self.config_manager.get_config_dir().to_path_buf();
+        let active_server = self
+            .connection
+            .server()
+            .filter(|_| self.connection.is_up() && self.proxy_config.mode == ProxyMode::BypassCn)
+            .map(str::to_owned);
+        let proxy_config = self.proxy_config.clone();
+        let task = tokio::spawn(async move {
+            let summary = ChinaIpDatabase::update_from_apnic(config_dir.clone()).await?;
+            let report = match active_server.as_deref() {
+                Some(server) => Some(ProxyRouter::apply(server, &proxy_config, &config_dir).await?),
+                None => None,
+            };
+            let routing_runtime = ProxyRouter::inspect_runtime_state().await;
+            Ok(OperationOutput::ChinaIpUpdated {
+                summary,
+                report,
+                routing_runtime,
+            })
+        });
+
+        self.pending_operation = Some(PendingOperation {
+            label: "Updating China IP list from APNIC".to_string(),
+            connection_may_change: false,
+            fallback,
+            task,
+        });
+    }
+
+    pub fn reset_china_ip_list(&mut self) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+        match ChinaIpDatabase::reset_to_builtin(self.config_manager.get_config_dir()) {
+            Ok(summary) => {
+                self.china_ip_summary = summary;
+                if self.connection.is_up() && self.proxy_config.mode == ProxyMode::BypassCn {
+                    self.proxy_dirty = true;
+                    self.set_success(
+                        "Restored built-in China IP list; press a to apply to the active tunnel",
+                    );
+                } else {
+                    self.set_success("Restored built-in China IP list");
+                }
+            }
+            Err(error) => self.set_error(format!("Failed to restore built-in list: {error:#}")),
+        }
+    }
+
+    pub fn proxy_needs_apply(&self) -> bool {
+        if !self.connection.is_up() || self.connection.server().is_none() {
+            return false;
+        }
+        if self.proxy_dirty {
+            return true;
+        }
+        if !self.routing_runtime.inspected {
+            return false;
+        }
+        self.proxy_config.uses_split_routing() != self.routing_runtime.is_split_active()
+    }
+
+    fn persist_proxy_config(&mut self, action: &str) {
+        let app_config = AppConfig {
+            proxy: self.proxy_config.clone(),
+        };
+        if let Err(error) = self.config_manager.save_config(&app_config) {
+            self.set_error(format!("Failed to save proxy settings: {error:#}"));
+            return;
+        }
+        if self.connection.is_up() && self.connection.server().is_some() {
+            self.proxy_dirty = true;
+            self.set_success(format!("{action}; press a to apply to active tunnel"));
+        } else {
+            self.proxy_dirty = false;
+            self.set_success(format!("{action}; takes effect on next connection"));
+        }
     }
 
     pub fn scroll_download_up(&mut self) {
@@ -1098,7 +1483,10 @@ impl App {
                 status,
                 status_error,
                 active_interfaces,
+                routing_report,
+                routing_runtime,
             } => {
+                self.routing_runtime = routing_runtime;
                 if !Self::same_active_set(&active_interfaces, std::slice::from_ref(&server)) {
                     let observed = Self::format_active_set(&active_interfaces);
                     self.reconcile_active_interfaces(active_interfaces);
@@ -1116,18 +1504,25 @@ impl App {
                 self.status_stale = status_error.is_some();
                 self.status_error = status_error;
                 self.status_poll_failed = false;
+                self.proxy_dirty = false;
+                let routing_summary = routing_report.summary_text();
+                self.last_routing_report = Some(routing_report);
                 if self.status_stale {
                     self.set_info(format!(
-                        "Connected to {server}; live status is temporarily unavailable"
+                        "Connected to {server} ({routing_summary}); live status is temporarily unavailable"
                     ));
                 } else {
-                    self.set_success(format!("Connected to {server}"));
+                    self.set_success(format!("Connected to {server} ({routing_summary})"));
                 }
             }
             OperationOutput::Disconnected {
                 server,
                 active_interfaces,
+                routing_runtime,
             } => {
+                self.routing_runtime = routing_runtime;
+                self.last_routing_report = None;
+                self.proxy_dirty = false;
                 let remaining = Self::format_active_set(&active_interfaces);
                 let all_disconnected = active_interfaces.is_empty();
                 self.reconcile_active_interfaces(active_interfaces);
@@ -1143,7 +1538,13 @@ impl App {
                 server,
                 servers,
                 active_interfaces,
+                routing_runtime,
             } => {
+                if let Some(runtime) = routing_runtime {
+                    self.routing_runtime = runtime;
+                    self.last_routing_report = None;
+                    self.proxy_dirty = false;
+                }
                 let refresh_error = match servers {
                     Ok(servers) => {
                         self.replace_servers(servers);
@@ -1217,10 +1618,49 @@ impl App {
                 }
                 self.set_success(format!("Endpoint saved for {server}; connect to use it"));
             }
-            OperationOutput::Status { server, status, ip } => {
+            OperationOutput::ProxyApplied {
+                server,
+                report,
+                routing_runtime,
+            } => {
+                self.routing_runtime = routing_runtime;
+                self.proxy_dirty = false;
+                let summary = report.summary_text();
+                self.last_routing_report = Some(report);
+                self.set_success(format!("Applied routing to {server} ({summary})"));
+            }
+            OperationOutput::ChinaIpUpdated {
+                summary,
+                report,
+                routing_runtime,
+            } => {
+                self.china_ip_summary = summary;
+                self.routing_runtime = routing_runtime;
+                if let Some(report) = report {
+                    self.proxy_dirty = false;
+                    let text = report.summary_text();
+                    self.last_routing_report = Some(report);
+                    self.set_success(format!(
+                        "Updated China IP list ({} IPv4, {} IPv6) and applied ({text})",
+                        summary.ipv4_count, summary.ipv6_count
+                    ));
+                } else {
+                    self.set_success(format!(
+                        "Updated China IP list from APNIC ({} IPv4, {} IPv6)",
+                        summary.ipv4_count, summary.ipv6_count
+                    ));
+                }
+            }
+            OperationOutput::Status {
+                server,
+                status,
+                ip,
+                routing_runtime,
+            } => {
                 self.connection = ConnectionState::Connected(server);
                 self.status = status;
                 self.current_ip = ip;
+                self.routing_runtime = routing_runtime;
                 self.status_stale = false;
                 self.status_error = None;
                 self.status_poll_failed = false;
@@ -1233,7 +1673,11 @@ impl App {
         let servers = self.servers.clone();
         self.last_status_poll = Some(Instant::now());
         self.status_task = Some(tokio::spawn(async move {
-            let active = VpnManager::get_active_connections().await?;
+            let (active_result, routing_runtime) = tokio::join!(
+                VpnManager::get_active_connections(),
+                ProxyRouter::inspect_runtime_state()
+            );
+            let active = active_result?;
             let managed_server = Self::single_managed_active(&active, &servers);
 
             let (status, status_error) = match managed_server.as_deref() {
@@ -1248,6 +1692,7 @@ impl App {
                 managed_server,
                 status,
                 status_error,
+                routing_runtime,
             })
         }));
     }
@@ -1270,6 +1715,7 @@ impl App {
         let task = self.status_task.take().expect("status task exists");
         match task.await {
             Ok(Ok(snapshot)) => {
+                self.routing_runtime = snapshot.routing_runtime;
                 if let Some(server) = snapshot.managed_server {
                     if self.connection.server() != Some(server.as_str()) {
                         self.current_ip = None;
@@ -1288,6 +1734,8 @@ impl App {
                     self.connection = ConnectionState::Disconnected;
                     self.status = VpnStatus::default();
                     self.current_ip = None;
+                    self.last_routing_report = None;
+                    self.proxy_dirty = false;
                     self.status_stale = false;
                     self.status_error = None;
                 } else {
@@ -1524,7 +1972,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ConnectionState, EndpointEditor, MAX_ENDPOINT_INPUT_BYTES};
+    use super::{
+        App, CidrListEditor, CidrListField, ConnectionState, EndpointEditor, MAX_CIDR_INPUT_BYTES,
+        MAX_ENDPOINT_INPUT_BYTES,
+    };
 
     #[test]
     fn endpoint_editor_prefills_first_peer_and_edits_at_the_cursor() {
@@ -1553,6 +2004,28 @@ mod tests {
         editor.cursor = editor.value.len();
         editor.insert('y');
         assert_eq!(editor.value.len(), MAX_ENDPOINT_INPUT_BYTES);
+    }
+
+    #[test]
+    fn cidr_editor_prefills_and_rejects_control_characters() {
+        let mut editor = CidrListEditor::new(
+            CidrListField::DirectCidrs,
+            &["198.51.100.0/24".into(), "223.5.5.5/32".into()],
+        );
+        assert_eq!(editor.value, "198.51.100.0/24, 223.5.5.5/32");
+        assert_eq!(editor.cursor, editor.value.len());
+        editor.backspace();
+        editor.insert('8');
+        assert_eq!(editor.value, "198.51.100.0/24, 223.5.5.5/38");
+        let snapshot = editor.value.clone();
+        for ch in ['\n', '\r', '\u{1b}', '中'] {
+            editor.insert(ch);
+        }
+        assert_eq!(editor.value, snapshot);
+        editor.value = "1".repeat(MAX_CIDR_INPUT_BYTES);
+        editor.cursor = editor.value.len();
+        editor.insert('2');
+        assert_eq!(editor.value.len(), MAX_CIDR_INPUT_BYTES);
     }
 
     #[test]

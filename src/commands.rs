@@ -57,6 +57,28 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_SECURE_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_ACTIVE_INTERFACES: usize = 256;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::V4 => "-4",
+            Self::V6 => "-6",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::V4 => "IPv4",
+            Self::V6 => "IPv6",
+        }
+    }
+}
+
 pub struct CommandExecutor;
 
 impl CommandExecutor {
@@ -139,6 +161,39 @@ impl CommandExecutor {
             command,
             &format!("query WireGuard interface `{config_name}`"),
         )
+    }
+
+    pub fn get_vpn_fwmark(config_name: &str) -> Result<Option<u32>> {
+        validate_interface_name(config_name)?;
+        let mut command = Self::privileged_command("wg")?;
+        command.args(["show", config_name, "fwmark"]);
+        let output = Self::run_command(
+            command,
+            &format!("query WireGuard fwmark for `{config_name}`"),
+        )?;
+        Self::parse_fwmark(&output)
+    }
+
+    /// Execute a read-only `ip` query without elevating privileges.
+    pub fn query_ip(family: IpFamily, args: &[&str]) -> Result<String> {
+        let executable = Self::resolve_trusted_executable("ip")?;
+        let mut command = Command::new(executable);
+        Self::configure_environment(&mut command)?;
+        command.arg(family.flag()).args(args);
+        Self::run_command_with_timeout(
+            command,
+            &format!("query {} routing state", family.label()),
+            Duration::from_secs(5),
+        )
+    }
+
+    /// Execute a privileged `ip -batch -` script to atomically install or clean
+    /// policy routing tables managed by wireguard-tui.
+    pub fn apply_ip_batch(family: IpFamily, batch: &[u8], action: &str) -> Result<()> {
+        let mut command = Self::privileged_command("ip")?;
+        command.args([family.flag(), "-batch", "-"]);
+        Self::run_command_with_input_timeout(command, batch, action, Duration::from_secs(30))?;
+        Ok(())
     }
 
     pub fn get_active_vpns() -> Result<Vec<String>> {
@@ -613,7 +668,16 @@ impl CommandExecutor {
         let _ = child.kill();
     }
 
-    fn run_command_with_input(mut command: Command, input: &[u8], action: &str) -> Result<String> {
+    fn run_command_with_input(command: Command, input: &[u8], action: &str) -> Result<String> {
+        Self::run_command_with_input_timeout(command, input, action, Duration::from_secs(10))
+    }
+
+    fn run_command_with_input_timeout(
+        mut command: Command,
+        input: &[u8],
+        action: &str,
+        timeout: Duration,
+    ) -> Result<String> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -638,7 +702,6 @@ impl CommandExecutor {
         let stderr_done = Arc::clone(&reader_done);
         let stderr_reader = thread::spawn(move || Self::read_stream(stderr, stderr_done));
 
-        let timeout = Duration::from_secs(10);
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         let status_result = loop {
@@ -778,6 +841,23 @@ impl CommandExecutor {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn parse_fwmark(output: &str) -> Result<Option<u32>> {
+        let value = output.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("off") {
+            return Ok(None);
+        }
+        Self::reject_control_characters(value, "wg fwmark output")?;
+        let parsed = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .map_or_else(
+                || value.parse::<u32>(),
+                |digits| u32::from_str_radix(digits, 16),
+            )
+            .with_context(|| format!("wg returned an invalid fwmark: {value:?}"))?;
+        Ok((parsed != 0).then_some(parsed))
     }
 
     fn reject_control_characters(value: &str, context: &str) -> Result<()> {
@@ -1108,6 +1188,22 @@ mod tests {
                 .is_err()
         );
         assert!(CommandExecutor::config_name_from_path(Path::new("/etc/wireguard/.conf")).is_err());
+    }
+
+    #[test]
+    fn parses_wireguard_fwmark_values() {
+        assert_eq!(CommandExecutor::parse_fwmark("off\n").unwrap(), None);
+        assert_eq!(CommandExecutor::parse_fwmark("0\n").unwrap(), None);
+        assert_eq!(
+            CommandExecutor::parse_fwmark("0xca6c\n").unwrap(),
+            Some(0xca6c)
+        );
+        assert_eq!(
+            CommandExecutor::parse_fwmark("51820\n").unwrap(),
+            Some(51820)
+        );
+        assert!(CommandExecutor::parse_fwmark("not-a-mark").is_err());
+        assert!(CommandExecutor::parse_fwmark("0x1\u{7}").is_err());
     }
 
     #[test]

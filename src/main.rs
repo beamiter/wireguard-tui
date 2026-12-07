@@ -2,6 +2,7 @@ mod app;
 mod commands;
 mod config;
 mod download;
+mod proxy;
 mod ui;
 mod vpn;
 
@@ -166,6 +167,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         {
             app.cancel_endpoint_edit();
         }
+        if app.cidr_editor.is_some() && key.kind == KeyEventKind::Press && key.code == KeyCode::Esc
+        {
+            app.cancel_cidr_editor();
+        }
         return false;
     }
 
@@ -181,6 +186,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 
     if app.endpoint_editor.is_some() {
         handle_endpoint_key(app, key);
+        return false;
+    }
+
+    if app.cidr_editor.is_some() {
+        handle_cidr_editor_key(app, key);
         return false;
     }
 
@@ -226,6 +236,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         Screen::Download => handle_download_key(app, key),
         Screen::Import => handle_import_key(app, key),
         Screen::Status => handle_status_key(app, key),
+        Screen::Proxy => handle_proxy_key(app, key),
         Screen::Help => {
             if key.kind == KeyEventKind::Press
                 && matches!(key.code, KeyCode::Esc | KeyCode::Char('?'))
@@ -263,6 +274,7 @@ fn handle_main_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('i') => app.handle_import(),
         KeyCode::Char('d') => app.request_delete(),
         KeyCode::Char('e') => app.request_endpoint_edit(),
+        KeyCode::Char('p') => app.show_proxy(),
         KeyCode::Char('s') => app.show_status(),
         KeyCode::Char('r') => app.refresh_all(),
         KeyCode::Char('/') => app.begin_search(),
@@ -300,6 +312,58 @@ fn handle_endpoint_key(app: &mut App, key: KeyEvent) {
         KeyCode::Home => editor.cursor = 0,
         KeyCode::End => editor.cursor = editor.value.len(),
         _ => {}
+    }
+}
+
+fn handle_cidr_editor_key(app: &mut App, key: KeyEvent) {
+    if key.kind == KeyEventKind::Press {
+        match key.code {
+            KeyCode::Esc => {
+                app.cancel_cidr_editor();
+                return;
+            }
+            KeyCode::Enter => {
+                app.save_cidr_editor();
+                return;
+            }
+            _ => {}
+        }
+    }
+    let Some(editor) = app.cidr_editor.as_mut() else {
+        return;
+    };
+    match key.code {
+        KeyCode::Char(character) => editor.insert(character),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete(),
+        KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
+        KeyCode::Right => editor.cursor = (editor.cursor + 1).min(editor.value.len()),
+        KeyCode::Home => editor.cursor = 0,
+        KeyCode::End => editor.cursor = editor.value.len(),
+        _ => {}
+    }
+}
+
+fn handle_proxy_key(app: &mut App, key: KeyEvent) {
+    let navigation = matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat);
+    if navigation {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.handle_proxy_up(),
+            KeyCode::Down | KeyCode::Char('j') => app.handle_proxy_down(),
+            _ => {}
+        }
+    }
+    if key.kind == KeyEventKind::Press {
+        match key.code {
+            KeyCode::Esc => app.current_screen = Screen::Main,
+            KeyCode::Enter | KeyCode::Char(' ') => app.handle_proxy_activate(),
+            KeyCode::Left | KeyCode::Char('h') => app.handle_proxy_step(false),
+            KeyCode::Right | KeyCode::Char('l') => app.handle_proxy_step(true),
+            KeyCode::Char('a') => app.apply_proxy_live(),
+            KeyCode::Char('u') => app.update_china_ip_list(),
+            KeyCode::Char('x') => app.reset_china_ip_list(),
+            _ => {}
+        }
     }
 }
 
