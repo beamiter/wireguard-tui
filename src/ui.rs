@@ -1,20 +1,27 @@
 use crate::app::{App, CidrListEditor, ConnectionState, EndpointEditor, Message, Screen};
-use crate::config::{ConfigDetails, ProxyMode};
+use crate::config::{parse_cidr_list_input, validate_endpoint, ConfigDetails, ProxyMode};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
         ScrollbarOrientation, ScrollbarState, Wrap,
     },
     Frame,
 };
 
 const ACCENT: Color = Color::Cyan;
+const SUCCESS: Color = Color::Green;
+const WARNING: Color = Color::Yellow;
+const DANGER: Color = Color::Red;
+const TEXT: Color = Color::White;
+const LABEL: Color = Color::Gray;
 const MUTED: Color = Color::DarkGray;
+
 const MIN_TERMINAL_WIDTH: u16 = 80;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
+const BRAILLE_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -64,6 +71,37 @@ pub fn supports_layout(width: u16, height: u16) -> bool {
     width >= MIN_TERMINAL_WIDTH && height >= MIN_TERMINAL_HEIGHT
 }
 
+fn spinner_glyph(frame_count: usize) -> &'static str {
+    BRAILLE_SPINNER[frame_count % BRAILLE_SPINNER.len()]
+}
+
+fn panel_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let border_color = if focused { ACCENT } else { MUTED };
+    let title_style = if focused {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(LABEL).add_modifier(Modifier::BOLD)
+    };
+    Block::default()
+        .title(Span::styled(title.into(), title_style))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+}
+
+fn modal_block(title: impl Into<String>, border_color: Color) -> Block<'static> {
+    Block::default()
+        .title(Span::styled(
+            title.into(),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+}
+
 fn draw_too_small(frame: &mut Frame, area: Rect) {
     let message = Paragraph::new(vec![
         Line::from(Span::styled(
@@ -77,82 +115,123 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
         )),
     ])
     .alignment(Alignment::Center)
-    .block(Block::default().borders(Borders::ALL));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(WARNING)),
+    );
     frame.render_widget(message, area);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let (connection, color) = match &app.connection {
-        ConnectionState::Unknown => ("State unknown".to_string(), Color::Yellow),
-        ConnectionState::Disconnected => ("Disconnected".to_string(), Color::Red),
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(MUTED));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let (conn_icon, conn_text, conn_color) = match &app.connection {
+        ConnectionState::Unknown => ("?", "Unknown".to_string(), WARNING),
+        ConnectionState::Disconnected => ("○", "Disconnected".to_string(), MUTED),
         ConnectionState::Connecting(server) => (
-            format!("Connecting: {}", sanitize_for_terminal(server)),
-            Color::Yellow,
+            spinner_glyph(app.spinner_frame),
+            format!("Connecting {}", sanitize_for_terminal(server)),
+            WARNING,
         ),
-        ConnectionState::Connected(server) => (
-            format!("Connected: {}", sanitize_for_terminal(server)),
-            Color::Green,
-        ),
+        ConnectionState::Connected(server) => ("●", sanitize_for_terminal(server), SUCCESS),
         ConnectionState::Disconnecting(server) => (
-            format!("Disconnecting: {}", sanitize_for_terminal(server)),
-            Color::Yellow,
+            spinner_glyph(app.spinner_frame),
+            format!("Stopping {}", sanitize_for_terminal(server)),
+            WARNING,
         ),
         ConnectionState::Degraded(server) => (
-            format!("Degraded: {}", sanitize_for_terminal(server)),
-            Color::Yellow,
+            "◐",
+            format!("{} (stale)", sanitize_for_terminal(server)),
+            WARNING,
         ),
         ConnectionState::Ambiguous(servers) => (
-            format!(
-                "Multiple/unmanaged: {}",
-                sanitize_for_terminal(&servers.join(", "))
-            ),
-            Color::Yellow,
+            "!",
+            format!("Multi: {}", sanitize_for_terminal(&servers.join(","))),
+            WARNING,
         ),
     };
 
-    let (proxy_badge, proxy_color) = if app.proxy_needs_apply() {
+    let (proxy_badge, proxy_style) = if app.proxy_needs_apply() {
         (
-            format!("[{} !]", app.proxy_config.mode.short_label()),
-            Color::Yellow,
+            format!(" ⇄ {} ! ", app.proxy_config.mode.short_label()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARNING)
+                .add_modifier(Modifier::BOLD),
         )
     } else if app.connection.is_up() && app.routing_runtime.is_split_active() {
         (
-            format!("[{} ●]", app.proxy_config.mode.short_label()),
-            Color::Green,
+            format!(" ⇄ {} ● ", app.proxy_config.mode.short_label()),
+            Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
         )
     } else {
-        (format!("[{}]", app.proxy_config.mode.short_label()), ACCENT)
+        (
+            format!(" ⇄ {} ", app.proxy_config.mode.short_label()),
+            Style::default().fg(ACCENT),
+        )
     };
 
-    let mut spans = vec![
+    let left_spans = vec![
         Span::styled(
-            " WireGuard TUI ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            " WG-TUI ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
-        Span::styled(connection, Style::default().fg(color)),
-        Span::raw("  "),
-        Span::styled(proxy_badge, Style::default().fg(proxy_color)),
+        Span::raw(" "),
+        Span::styled(
+            format!("{conn_icon} {conn_text}"),
+            Style::default().fg(conn_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(proxy_badge, proxy_style),
     ];
-    if let Some(label) = app.operation_label() {
-        const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
-        spans.extend([
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "{} {}",
-                    SPINNER[app.spinner_frame % SPINNER.len()],
-                    sanitize_for_terminal(label)
-                ),
-                Style::default().fg(Color::Yellow),
-            ),
-        ]);
+
+    let tabs = [
+        ("1", "Servers", Screen::Main),
+        ("2", "Proxy", Screen::Proxy),
+        ("3", "Status", Screen::Status),
+        ("4", "Import", Screen::Import),
+    ];
+    let mut right_spans = Vec::with_capacity(tabs.len() * 3);
+    for (index, (key, name, screen)) in tabs.iter().enumerate() {
+        if index > 0 {
+            right_spans.push(Span::raw(" "));
+        }
+        let active = app.current_screen == *screen;
+        if active {
+            right_spans.push(Span::styled(
+                format!(" {key}:{name} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            right_spans.push(Span::styled(format!("{key}:"), Style::default().fg(MUTED)));
+            right_spans.push(Span::styled(*name, Style::default().fg(LABEL)));
+        }
     }
 
-    let header = Paragraph::new(Line::from(spans))
-        .block(Block::default().borders(Borders::ALL))
-        .alignment(Alignment::Left);
-    frame.render_widget(header, area);
+    let tabs_width = 36_u16;
+    let header_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(20), Constraint::Length(tabs_width)])
+        .split(inner);
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), header_cols[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        header_cols[1],
+    );
 }
 
 fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
@@ -167,16 +246,53 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
     let visible = app.visible_server_indices();
+    let show_search_bar = app.search_active || !app.search_query.is_empty();
     let title = if app.search_query.is_empty() {
         format!(" Servers ({}) ", app.servers.len())
     } else {
-        format!(
-            " Servers ({}/{}) | /{}{} ",
-            visible.len(),
-            app.servers.len(),
-            sanitize_for_terminal(&app.search_query),
-            if app.search_active { "_" } else { "" }
-        )
+        format!(" Servers ({}/{}) ", visible.len(), app.servers.len())
+    };
+
+    let list_block = panel_block(title, !app.search_active);
+
+    let list_area = if show_search_bar && area.height >= 6 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(3)])
+            .split(area);
+        let search_border = if app.search_active { ACCENT } else { WARNING };
+        let cursor = if app.search_active { "▌" } else { "" };
+        let search_line = Line::from(vec![
+            Span::styled(
+                " / ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_for_terminal(&app.search_query),
+                Style::default().fg(TEXT),
+            ),
+            Span::styled(cursor, Style::default().fg(ACCENT)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(search_line).block(
+                Block::default()
+                    .title(Span::styled(
+                        if app.search_active {
+                            " Search (Enter done, Esc clear) "
+                        } else {
+                            " Filter active (Esc clear) "
+                        },
+                        Style::default().fg(search_border),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(search_border)),
+            ),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        area
     };
 
     if visible.is_empty() {
@@ -185,24 +301,41 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from(""),
                 Line::from(Span::styled(
                     "No WireGuard configs found",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("Press i to scan your Downloads folder."),
+                Line::from(vec![
+                    Span::raw("Press "),
+                    keycap("i"),
+                    Span::raw(" to import from Downloads"),
+                ]),
+                Line::from(vec![
+                    Span::raw("or "),
+                    keycap("o"),
+                    Span::raw(" for download instructions."),
+                ]),
             ]
         } else {
             vec![
                 Line::from(""),
-                Line::from("No servers match this search."),
-                Line::from("Press Esc to clear the filter."),
+                Line::from(Span::styled(
+                    "No servers match this filter",
+                    Style::default().fg(WARNING),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("Press "),
+                    keycap("Esc"),
+                    Span::raw(" to clear search."),
+                ]),
             ]
         };
         frame.render_widget(
             Paragraph::new(text)
                 .alignment(Alignment::Center)
                 .wrap(Wrap { trim: true })
-                .block(Block::default().title(title).borders(Borders::ALL)),
-            area,
+                .block(list_block),
+            list_area,
         );
         return;
     }
@@ -211,23 +344,43 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .filter_map(|index| app.servers.get(*index))
         .map(|server| {
+            let is_connecting = matches!(
+                &app.connection,
+                ConnectionState::Connecting(active) | ConnectionState::Disconnecting(active)
+                    if active == server
+            );
             let is_active = app.connection.contains(server) && app.connection.is_up();
-            let marker = if is_active { "●" } else { "○" };
-            let style = if is_active {
-                Style::default().fg(Color::Green)
+            let (marker, marker_color, name_style, suffix) = if is_connecting {
+                (
+                    spinner_glyph(app.spinner_frame),
+                    WARNING,
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                    Some((" …", Style::default().fg(WARNING))),
+                )
+            } else if is_active {
+                (
+                    "●",
+                    SUCCESS,
+                    Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                    Some((" ON", Style::default().fg(SUCCESS))),
+                )
             } else {
-                Style::default().fg(Color::White)
+                ("○", MUTED, Style::default().fg(TEXT), None)
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" {marker} "), style),
-                Span::styled(sanitize_for_terminal(server), style),
-            ]))
+            let mut spans = vec![
+                Span::styled(format!(" {marker} "), Style::default().fg(marker_color)),
+                Span::styled(sanitize_for_terminal(server), name_style),
+            ];
+            if let Some((badge, style)) = suffix {
+                spans.push(Span::styled(badge, style));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
     let list = List::new(items)
-        .block(Block::default().title(title).borders(Borders::ALL))
-        .highlight_symbol("› ")
+        .block(list_block)
+        .highlight_symbol("▸ ")
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -235,16 +388,21 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         );
     let mut state = ListState::default().with_selected(Some(app.selected_index));
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, list_area, &mut state);
 
-    if visible.len() > area.height.saturating_sub(2) as usize {
+    let viewport_rows = list_area.height.saturating_sub(2) as usize;
+    if visible.len() > viewport_rows {
         let mut scrollbar_state = ScrollbarState::new(visible.len()).position(app.selected_index);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_symbol("┃")
+            .track_symbol(Some("│"))
             .begin_symbol(None)
-            .end_symbol(None);
+            .end_symbol(None)
+            .style(Style::default().fg(MUTED))
+            .thumb_style(Style::default().fg(ACCENT));
         frame.render_stateful_widget(
             scrollbar,
-            area.inner(Margin {
+            list_area.inner(Margin {
                 vertical: 1,
                 horizontal: 0,
             }),
@@ -256,9 +414,15 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_details(frame: &mut Frame, area: Rect, app: &App) {
     let Some(server) = app.selected_server() else {
         frame.render_widget(
-            Paragraph::new("Select a server to inspect its configuration.")
-                .alignment(Alignment::Center)
-                .block(Block::default().title(" Details ").borders(Borders::ALL)),
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Select a server to inspect its configuration.",
+                    Style::default().fg(MUTED),
+                )),
+            ])
+            .alignment(Alignment::Center)
+            .block(panel_block(" Details ", false)),
             area,
         );
         return;
@@ -324,61 +488,92 @@ fn build_details_lines(
     live: Option<LiveDetails<'_>>,
     proxy_summary: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(Span::styled(
-        sanitize_for_terminal(server),
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-    ))];
+    let mut header_spans = vec![
+        Span::styled(
+            if live.is_some() { "● " } else { "○ " },
+            Style::default().fg(if live.is_some() { SUCCESS } else { MUTED }),
+        ),
+        Span::styled(
+            sanitize_for_terminal(server),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(live) = live {
+        header_spans.push(Span::raw("  "));
+        header_spans.push(Span::styled(
+            if live.stale { " STALE " } else { " ACTIVE " },
+            Style::default()
+                .fg(Color::Black)
+                .bg(if live.stale { WARNING } else { SUCCESS })
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let mut lines = vec![Line::from(header_spans)];
 
     if let Some(details) = details {
-        push_detail(&mut lines, "Address", details.interface_address.as_deref());
-        push_detail(&mut lines, "DNS", details.dns.as_deref());
-        push_detail(&mut lines, "Endpoint", details.endpoint.as_deref());
-        push_detail(&mut lines, "Allowed IPs", details.allowed_ips.as_deref());
-        let public_key = details.peer_public_key.as_deref().map(shorten_key);
-        push_detail(&mut lines, "Peer key", public_key.as_deref());
-        push_detail(
+        push_aligned_detail(
             &mut lines,
-            "Private key",
-            Some(if details.private_key_configured {
-                "Configured (hidden)"
-            } else {
-                "Missing"
-            }),
+            "Address",
+            details.interface_address.as_deref(),
+            TEXT,
         );
-        push_detail(
+        push_aligned_detail(&mut lines, "DNS", details.dns.as_deref(), TEXT);
+        push_aligned_detail(&mut lines, "Endpoint", details.endpoint.as_deref(), TEXT);
+        push_aligned_detail(
+            &mut lines,
+            "Allowed IPs",
+            details.allowed_ips.as_deref(),
+            TEXT,
+        );
+        let public_key = details.peer_public_key.as_deref().map(shorten_key);
+        push_aligned_detail(&mut lines, "Peer key", public_key.as_deref(), LABEL);
+        let (key_text, key_color) = if details.private_key_configured {
+            ("Configured (hidden)", SUCCESS)
+        } else {
+            ("Missing", DANGER)
+        };
+        push_aligned_detail(&mut lines, "Private key", Some(key_text), key_color);
+        push_aligned_detail(
             &mut lines,
             "Keepalive",
             details.persistent_keepalive.as_deref(),
+            TEXT,
         );
     } else if let Some(error) = details_error {
         lines.push(Line::from(Span::styled(
             format!("Config unavailable: {}", sanitize_for_terminal(error)),
-            Style::default().fg(Color::Red),
+            Style::default().fg(DANGER),
         )));
     }
     if let Some(proxy) = proxy_summary {
-        push_detail(&mut lines, "Proxy", Some(proxy));
+        let proxy_color = if proxy.contains("pending") {
+            WARNING
+        } else if proxy.contains("active") {
+            SUCCESS
+        } else {
+            ACCENT
+        };
+        push_aligned_detail(&mut lines, "Proxy", Some(proxy), proxy_color);
     }
 
     if let Some(live) = live {
-        lines.push(Line::from(Span::styled(
-            if live.stale {
-                "Live status (stale)"
-            } else {
-                "Live status"
-            },
-            Style::default()
-                .fg(if live.stale {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                })
-                .add_modifier(Modifier::BOLD),
-        )));
-        push_detail(&mut lines, "Handshake", live.handshake);
-        push_detail(&mut lines, "Received", live.received);
-        push_detail(&mut lines, "Sent", live.sent);
-        push_detail(&mut lines, "Public IP", live.public_ip);
+        let (label, color) = if live.stale {
+            ("Live status (stale)", WARNING)
+        } else {
+            ("Live status", SUCCESS)
+        };
+        lines.push(Line::from(vec![
+            Span::styled("── ", Style::default().fg(MUTED)),
+            Span::styled(
+                label,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ──────────────────────", Style::default().fg(MUTED)),
+        ]));
+        push_aligned_detail(&mut lines, "Handshake", live.handshake, TEXT);
+        push_aligned_detail(&mut lines, "Received", live.received, SUCCESS);
+        push_aligned_detail(&mut lines, "Sent", live.sent, ACCENT);
+        push_aligned_detail(&mut lines, "Public IP", live.public_ip, SUCCESS);
     }
 
     lines
@@ -388,12 +583,21 @@ fn render_details(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(Block::default().title(" Details ").borders(Borders::ALL)),
+            .block(panel_block(" Details ", false)),
         area,
     );
 }
 
 fn draw_download(frame: &mut Frame, area: Rect, app: &App) {
+    let step_badge = |num: &'static str| {
+        Span::styled(
+            format!(" {num} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
     let lines = vec![
         Line::from(Span::styled(
             "Download WireGuard configurations",
@@ -401,47 +605,75 @@ fn draw_download(frame: &mut Frame, area: Rect, app: &App) {
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("1. Open: ", Style::default().fg(Color::Yellow)),
+            step_badge("1"),
+            Span::styled(
+                " Open provider page: ",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 sanitize_for_terminal(app.downloader.get_download_url()),
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(SUCCESS)
                     .add_modifier(Modifier::UNDERLINED),
             ),
         ]),
-        Line::from("   Press b to launch the system browser."),
-        Line::from(""),
         Line::from(vec![
-            Span::styled("2. Sign in: ", Style::default().fg(Color::Yellow)),
-            Span::raw("enter provider credentials only in the browser page."),
-        ]),
-        Line::from("   wireguard-tui never stores or sends provider credentials."),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("3. Download: ", Style::default().fg(Color::Yellow)),
-            Span::raw("choose the servers you need and save their .conf files to:"),
-        ]),
-        Line::from(format!(
-            "   {}",
-            sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string())
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("4. Import: ", Style::default().fg(Color::Yellow)),
-            Span::raw("return here and press i."),
+            Span::raw("    Press "),
+            keycap("b"),
+            Span::raw(" to launch the system browser."),
         ]),
         Line::from(""),
+        Line::from(vec![
+            step_badge("2"),
+            Span::styled(
+                " Sign in safely: ",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("enter credentials only in your browser."),
+        ]),
         Line::from(Span::styled(
-            "Security: imported files are validated; shell hooks and unsafe names are rejected.",
-            Style::default().fg(Color::Yellow),
+            "    wireguard-tui never stores or sends provider credentials.",
+            Style::default().fg(LABEL),
         )),
+        Line::from(""),
+        Line::from(vec![
+            step_badge("3"),
+            Span::styled(
+                " Save .conf files to: ",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string()),
+                Style::default().fg(ACCENT),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            step_badge("4"),
+            Span::styled(
+                " Import into WireGuard: ",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("return here and press "),
+            keycap("i"),
+            Span::raw("."),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " ⚠ Security: ",
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "imported files are validated; shell hooks and unsafe names are rejected.",
+                Style::default().fg(WARNING),
+            ),
+        ]),
     ];
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(" Download & Import ")
-            .borders(Borders::ALL),
-    );
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(panel_block(" Download & Import Guide ", true));
     let max_scroll = paragraph
         .line_count(area.width)
         .saturating_sub(area.height as usize)
@@ -456,20 +688,28 @@ fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(""),
             Line::from(Span::styled(
                 "No safe WireGuard configs found",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-            Line::from(format!(
-                "Scanned: {}",
-                sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string())
-            )),
-            Line::from("Press o for download instructions or r to scan again."),
+            Line::from(vec![
+                Span::styled("Scanned: ", Style::default().fg(LABEL)),
+                Span::styled(
+                    sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string()),
+                    Style::default().fg(ACCENT),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::raw("Press "),
+                keycap("o"),
+                Span::raw(" for download instructions or "),
+                keycap("r"),
+                Span::raw(" to scan again."),
+            ]),
         ])
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
-        .block(Block::default().title(" Import ").borders(Borders::ALL));
+        .block(panel_block(" Import Configurations ", true));
         frame.render_widget(empty, area);
         return;
     }
@@ -480,14 +720,23 @@ fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
         .enumerate()
         .map(|(index, path)| {
             let checked = app.import_checked.get(index).copied().unwrap_or(false);
-            let checkbox = if checked { "[x]" } else { "[ ]" };
-            let style = Style::default().fg(if checked { Color::Green } else { Color::White });
+            let (checkbox, box_color, text_color) = if checked {
+                ("☑", SUCCESS, TEXT)
+            } else {
+                ("☐", MUTED, LABEL)
+            };
             let display = app.import_display.get(index).cloned().unwrap_or_else(|| {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "unknown".to_string())
             });
-            ListItem::new(format!(" {checkbox} {}", sanitize_for_terminal(&display))).style(style)
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {checkbox} "), Style::default().fg(box_color)),
+                Span::styled(
+                    sanitize_for_terminal(&display),
+                    Style::default().fg(text_color),
+                ),
+            ]))
         })
         .collect();
     let selected_count = app
@@ -496,12 +745,12 @@ fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
         .filter(|checked| **checked)
         .count();
     let title = format!(
-        " Import | {} found, {selected_count} selected ",
+        " Import ({} found · {selected_count} selected) ",
         app.import_configs.len()
     );
     let list = List::new(items)
-        .block(Block::default().title(title).borders(Borders::ALL))
-        .highlight_symbol("› ")
+        .block(panel_block(title, true))
+        .highlight_symbol("▸ ")
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -510,34 +759,58 @@ fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
         );
     let mut state = ListState::default().with_selected(Some(app.import_selected));
     frame.render_stateful_widget(list, area, &mut state);
+
+    let viewport_rows = area.height.saturating_sub(2) as usize;
+    if app.import_configs.len() > viewport_rows {
+        let mut scrollbar_state =
+            ScrollbarState::new(app.import_configs.len()).position(app.import_selected);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_symbol("┃")
+            .track_symbol(Some("│"))
+            .begin_symbol(None)
+            .end_symbol(None)
+            .style(Style::default().fg(MUTED))
+            .thumb_style(Style::default().fg(ACCENT));
+        frame.render_stateful_widget(
+            scrollbar,
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    let mut lines = Vec::new();
-    push_detail(
-        &mut lines,
-        "Interface",
-        non_empty(&app.status.interface).or_else(|| app.connection.server()),
-    );
-    push_detail(
-        &mut lines,
-        "State",
-        Some(match &app.connection {
-            ConnectionState::Unknown => "Unknown / unavailable",
-            ConnectionState::Disconnected => "Disconnected",
-            ConnectionState::Connecting(_) => "Connecting",
-            ConnectionState::Connected(_) => "Connected",
-            ConnectionState::Disconnecting(_) => "Disconnecting",
-            ConnectionState::Degraded(_) => "Degraded / stale",
-            ConnectionState::Ambiguous(_) => "Multiple or unmanaged interfaces",
-        }),
-    );
-    push_detail(&mut lines, "Public IP", app.current_ip.as_deref());
-    push_detail(
-        &mut lines,
-        "Proxy mode",
-        Some(app.proxy_config.mode.description()),
-    );
+    let has_diagnostic = app.status_error.is_some();
+    let vertical = if has_diagnostic {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(9), Constraint::Length(4)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(9)])
+            .split(area)
+    };
+
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(vertical[0]);
+
+    let (state_text, state_color) = match &app.connection {
+        ConnectionState::Unknown => ("Unknown / unavailable", WARNING),
+        ConnectionState::Disconnected => ("Disconnected", MUTED),
+        ConnectionState::Connecting(_) => ("Connecting", WARNING),
+        ConnectionState::Connected(_) => ("Connected", SUCCESS),
+        ConnectionState::Disconnecting(_) => ("Disconnecting", WARNING),
+        ConnectionState::Degraded(_) => ("Degraded / stale", WARNING),
+        ConnectionState::Ambiguous(_) => ("Multiple or unmanaged", WARNING),
+    };
+
     let split_state = if let Some(report) = &app.last_routing_report {
         if app.proxy_needs_apply() {
             format!("{} (pending apply)", report.summary_text())
@@ -546,7 +819,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         }
     } else if app.routing_runtime.is_split_active() {
         format!(
-            "Active (IPv4 direct: {}, IPv6 direct: {})",
+            "Active (IPv4 {}, IPv6 {})",
             if app.routing_runtime.direct_v4_active {
                 "on"
             } else {
@@ -559,121 +832,242 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             }
         )
     } else if app.proxy_needs_apply() {
-        "Not applied to active tunnel (press p -> a)".to_string()
+        "Not applied (press 2 -> a)".to_string()
     } else {
         "Inactive".to_string()
     };
-    push_detail(&mut lines, "Split routing", Some(split_state.as_str()));
-    lines.push(Line::from(""));
-    push_detail(&mut lines, "Endpoint", non_empty(&app.status.endpoint));
-    push_detail(
-        &mut lines,
+
+    let mut tunnel_lines = Vec::new();
+    push_aligned_detail(
+        &mut tunnel_lines,
+        "Interface",
+        non_empty(&app.status.interface).or_else(|| app.connection.server()),
+        ACCENT,
+    );
+    push_aligned_detail(&mut tunnel_lines, "State", Some(state_text), state_color);
+    push_aligned_detail(
+        &mut tunnel_lines,
+        "Public IP",
+        app.current_ip.as_deref(),
+        SUCCESS,
+    );
+    push_aligned_detail(
+        &mut tunnel_lines,
+        "Proxy mode",
+        Some(app.proxy_config.mode.description()),
+        ACCENT,
+    );
+    push_aligned_detail(
+        &mut tunnel_lines,
+        "Split route",
+        Some(split_state.as_str()),
+        if app.proxy_needs_apply() {
+            WARNING
+        } else if app.routing_runtime.is_split_active() {
+            SUCCESS
+        } else {
+            LABEL
+        },
+    );
+    push_aligned_detail(
+        &mut tunnel_lines,
+        "Endpoint",
+        non_empty(&app.status.endpoint),
+        TEXT,
+    );
+    push_aligned_detail(
+        &mut tunnel_lines,
         "Allowed IPs",
         non_empty(&app.status.allowed_ips),
+        TEXT,
     );
-    push_detail(
-        &mut lines,
-        "Listening port",
-        non_empty(&app.status.listening_port),
-    );
-    push_detail(
-        &mut lines,
-        "Latest handshake",
-        non_empty(&app.status.latest_handshake),
-    );
-    lines.push(Line::from(""));
-    push_detail(
-        &mut lines,
-        "Received",
-        non_empty(&app.status.transfer_received),
-    );
-    push_detail(&mut lines, "Sent", non_empty(&app.status.transfer_sent));
-    let public_key = non_empty(&app.status.public_key).map(shorten_key);
-    push_detail(&mut lines, "Public key", public_key.as_deref());
 
-    if let Some(error) = &app.status_error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Diagnostic: ", Style::default().fg(Color::Yellow)),
-            Span::styled(
-                sanitize_for_terminal(error),
-                Style::default().fg(Color::Red),
-            ),
-        ]));
-    }
-
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(if app.status_stale {
-                " Status (stale) "
-            } else {
-                " Status "
-            })
-            .borders(Borders::ALL),
-    );
-    let max_scroll = paragraph
-        .line_count(area.width)
-        .saturating_sub(area.height as usize)
+    let tunnel_title = if app.status_stale {
+        " Tunnel & Routing (stale) "
+    } else {
+        " Tunnel & Routing "
+    };
+    let tunnel_para = Paragraph::new(tunnel_lines)
+        .wrap(Wrap { trim: false })
+        .block(panel_block(tunnel_title, true));
+    let tunnel_max_scroll = tunnel_para
+        .line_count(columns[0].width)
+        .saturating_sub(columns[0].height as usize)
         .min(u16::MAX as usize) as u16;
     frame.render_widget(
-        paragraph.scroll((app.status_scroll.min(max_scroll), 0)),
-        area,
+        tunnel_para.scroll((app.status_scroll.min(tunnel_max_scroll), 0)),
+        columns[0],
     );
+
+    let mut peer_lines = Vec::new();
+    push_aligned_detail(
+        &mut peer_lines,
+        "Listen port",
+        non_empty(&app.status.listening_port),
+        TEXT,
+    );
+    push_aligned_detail(
+        &mut peer_lines,
+        "Handshake",
+        non_empty(&app.status.latest_handshake),
+        TEXT,
+    );
+    push_aligned_detail(
+        &mut peer_lines,
+        "Received",
+        non_empty(&app.status.transfer_received),
+        SUCCESS,
+    );
+    push_aligned_detail(
+        &mut peer_lines,
+        "Sent",
+        non_empty(&app.status.transfer_sent),
+        ACCENT,
+    );
+    let public_key = non_empty(&app.status.public_key).map(shorten_key);
+    push_aligned_detail(&mut peer_lines, "Public key", public_key.as_deref(), LABEL);
+    if !app.connection.is_up() {
+        peer_lines.push(Line::from(""));
+        peer_lines.push(Line::from(vec![
+            Span::raw(" Press "),
+            keycap("1"),
+            Span::raw(" to pick a server and "),
+            keycap("Enter"),
+            Span::raw(" to connect."),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(peer_lines)
+            .wrap(Wrap { trim: false })
+            .block(panel_block(" Peer & Transfer ", false)),
+        columns[1],
+    );
+
+    if let Some(error) = &app.status_error {
+        let diag = Paragraph::new(Line::from(vec![
+            Span::styled(
+                " ⚠ ",
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(sanitize_for_terminal(error), Style::default().fg(DANGER)),
+        ]))
+        .wrap(Wrap { trim: false })
+        .block(modal_block(" Diagnostic ", WARNING));
+        frame.render_widget(diag, vertical[1]);
+    }
 }
 
 fn draw_proxy(frame: &mut Frame, area: Rect, app: &App) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(5)])
+        .constraints([Constraint::Length(7), Constraint::Min(6)])
         .split(area);
+
+    let mode_spans = |selected: ProxyMode| -> Vec<Span<'static>> {
+        let modes = [
+            (ProxyMode::BypassCn, "Bypass CN"),
+            (ProxyMode::Global, "Global"),
+            (ProxyMode::Custom, "Custom"),
+        ];
+        let mut spans = Vec::with_capacity(modes.len() * 2);
+        for (idx, (mode, label)) in modes.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::raw(" "));
+            }
+            if *mode == selected {
+                spans.push(Span::styled(
+                    format!(" ● {label} "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(SUCCESS)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    format!(" ○ {label} "),
+                    Style::default().fg(MUTED),
+                ));
+            }
+        }
+        spans
+    };
+
+    let ipv6_spans = if app.proxy_config.bypass_ipv6 {
+        vec![
+            Span::styled(
+                " ● ON ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(SUCCESS)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Bypass China IPv6 when IPv6 gateway exists",
+                Style::default().fg(LABEL),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(" ○ OFF ", Style::default().fg(LABEL).bg(MUTED)),
+            Span::styled("  IPv4 bypass only", Style::default().fg(MUTED)),
+        ]
+    };
 
     let direct_preview = format_cidr_preview(&app.proxy_config.direct_cidrs);
     let proxy_preview = format_cidr_preview(&app.proxy_config.proxy_cidrs);
     let cn_db_label = format!(
-        "{} ({} IPv4, {} IPv6)",
+        "{} ({} IPv4 · {} IPv6)",
         app.china_ip_summary.source.label(),
-        app.china_ip_summary.ipv4_count,
-        app.china_ip_summary.ipv6_count
+        format_count(app.china_ip_summary.ipv4_count),
+        format_count(app.china_ip_summary.ipv6_count),
     );
 
-    let rows = [
-        (
-            "Routing mode",
-            app.proxy_config.mode.description().to_string(),
+    let make_row = |label: &'static str, mut value_spans: Vec<Span<'static>>| {
+        let mut spans = vec![Span::styled(
+            format!(" {label:<19} "),
+            Style::default().fg(LABEL).add_modifier(Modifier::BOLD),
+        )];
+        spans.append(&mut value_spans);
+        ListItem::new(Line::from(spans))
+    };
+
+    let items = vec![
+        make_row("Routing mode", mode_spans(app.proxy_config.mode)),
+        make_row("China IPv6 bypass", ipv6_spans),
+        make_row(
+            "Custom direct CIDRs",
+            vec![Span::styled(
+                sanitize_for_terminal(&direct_preview),
+                Style::default().fg(if app.proxy_config.direct_cidrs.is_empty() {
+                    MUTED
+                } else {
+                    SUCCESS
+                }),
+            )],
         ),
-        (
-            "Bypass China IPv6",
-            if app.proxy_config.bypass_ipv6 {
-                "[x] Enabled (when IPv6 gateway exists)".to_string()
-            } else {
-                "[ ] Disabled".to_string()
-            },
+        make_row(
+            "Custom proxy CIDRs",
+            vec![Span::styled(
+                sanitize_for_terminal(&proxy_preview),
+                Style::default().fg(if app.proxy_config.proxy_cidrs.is_empty() {
+                    MUTED
+                } else {
+                    ACCENT
+                }),
+            )],
         ),
-        ("Custom direct CIDRs", direct_preview),
-        ("Custom proxy CIDRs", proxy_preview),
-        ("China IP database", cn_db_label),
+        make_row(
+            "China IP database",
+            vec![Span::styled(
+                sanitize_for_terminal(&cn_db_label),
+                Style::default().fg(ACCENT),
+            )],
+        ),
     ];
 
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|(label, value)| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" {label:<20} "), Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    sanitize_for_terminal(value),
-                    Style::default().fg(Color::White),
-                ),
-            ]))
-        })
-        .collect();
-
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(" Proxy & Split Routing ")
-                .borders(Borders::ALL),
-        )
-        .highlight_symbol("› ")
+        .block(panel_block(" Proxy & Split Routing ", true))
+        .highlight_symbol("▸ ")
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -683,51 +1077,72 @@ fn draw_proxy(frame: &mut Frame, area: Rect, app: &App) {
     let mut state = ListState::default().with_selected(Some(app.proxy_selected));
     frame.render_stateful_widget(list, sections[0], &mut state);
 
-    let policy_note = match app.proxy_config.mode {
-        ProxyMode::BypassCn => {
-            "Non-China networks -> WireGuard VPN; China networks & LAN -> Direct."
-        }
-        ProxyMode::Global => {
-            "All traffic routed through WireGuard VPN; no China bypass routes installed."
-        }
-        ProxyMode::Custom => {
-            "Only custom direct CIDRs & LAN go direct; all other traffic -> WireGuard VPN."
-        }
+    let (flow_direct, flow_vpn) = match app.proxy_config.mode {
+        ProxyMode::BypassCn => (
+            "China IPs, LAN & direct CIDRs",
+            "Non-China IPs & proxy CIDRs",
+        ),
+        ProxyMode::Global => ("Local LAN only", "All Internet traffic (global)"),
+        ProxyMode::Custom => ("LAN & custom direct CIDRs", "All other Internet traffic"),
     };
 
-    let mut info_lines = vec![Line::from(vec![
-        Span::styled("Policy: ", Style::default().fg(Color::Yellow)),
-        Span::styled(policy_note, Style::default().fg(Color::White)),
-    ])];
+    let mut info_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "  Direct ──▶ ",
+                Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(flow_direct, Style::default().fg(TEXT)),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  Tunnel ──▶ ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(flow_vpn, Style::default().fg(TEXT)),
+        ]),
+    ];
 
     let runtime_line = if let Some(server) = app.connection.server() {
         if app.proxy_needs_apply() {
-            Line::from(Span::styled(
-                format!(
-                    "Pending changes for active tunnel '{}': press a to apply immediately.",
-                    sanitize_for_terminal(server)
+            Line::from(vec![
+                Span::styled(
+                    "  ⚠ ",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
                 ),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ))
+                Span::styled(
+                    format!(
+                        "Pending changes for '{}': press ",
+                        sanitize_for_terminal(server)
+                    ),
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ),
+                keycap("a"),
+                Span::styled(
+                    " to apply live.",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ),
+            ])
         } else if let Some(report) = &app.last_routing_report {
             Line::from(vec![
-                Span::styled("Applied: ", Style::default().fg(Color::Green)),
+                Span::styled(
+                    "  ✓ Applied: ",
+                    Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     sanitize_for_terminal(&report.summary_text()),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(SUCCESS),
                 ),
             ])
         } else if app.routing_runtime.is_split_active() {
             Line::from(Span::styled(
-                "Kernel split-routing rules are active.",
-                Style::default().fg(Color::Green),
+                "  ✓ Kernel split-routing rules are active.",
+                Style::default().fg(SUCCESS),
             ))
         } else {
             Line::from(Span::styled(
                 format!(
-                    "Active tunnel '{}' has no split-routing rules installed.",
+                    "  ● Active tunnel '{}' has no split-routing rules installed.",
                     sanitize_for_terminal(server)
                 ),
                 Style::default().fg(ACCENT),
@@ -735,47 +1150,50 @@ fn draw_proxy(frame: &mut Frame, area: Rect, app: &App) {
         }
     } else {
         Line::from(Span::styled(
-            "Disconnected: saved settings will apply automatically when you connect.",
+            "  ○ Disconnected: saved settings apply automatically on next connect.",
             Style::default().fg(MUTED),
         ))
     };
     info_lines.push(runtime_line);
-    info_lines.push(Line::from(Span::styled(
-        "Tip: Enter/Space changes option; u updates China IPs from APNIC; x restores built-in.",
-        Style::default().fg(MUTED),
-    )));
 
     frame.render_widget(
-        Paragraph::new(info_lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(" Routing Status ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(info_lines)
+            .wrap(Wrap { trim: false })
+            .block(panel_block(" Routing Flow & Status ", false)),
         sections[1],
     );
 }
 
+fn format_count(value: usize) -> String {
+    let raw = value.to_string();
+    let mut formatted = String::with_capacity(raw.len() + raw.len() / 3);
+    for (index, ch) in raw.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(ch);
+    }
+    formatted.chars().rev().collect()
+}
+
 fn format_cidr_preview(cidrs: &[String]) -> String {
     if cidrs.is_empty() {
-        return "(none) - Enter to edit".to_string();
+        return "None (press Enter to add)".to_string();
     }
     let joined = cidrs.join(", ");
-    if joined.chars().count() <= 38 {
-        format!("({}) {joined}", cidrs.len())
+    if joined.chars().count() <= 36 {
+        format!("{} rule(s) · {joined}", cidrs.len())
     } else {
-        let prefix: String = joined.chars().take(37).collect();
-        format!("({}) {prefix}…", cidrs.len())
+        let prefix: String = joined.chars().take(35).collect();
+        format!("{} rule(s) · {prefix}…", cidrs.len())
     }
 }
 
 fn draw_cidr_editor(frame: &mut Frame, area: Rect, editor: &CidrListEditor) {
-    let popup = centered_rect(94, 13, area);
+    let popup = centered_rect(94, 14, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Block::default()
-            .title(format!(" {} ", editor.field.title()))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT)),
+        modal_block(format!(" {} ", editor.field.title()), ACCENT),
         popup,
     );
     let inner = popup.inner(Margin {
@@ -784,23 +1202,56 @@ fn draw_cidr_editor(frame: &mut Frame, area: Rect, editor: &CidrListEditor) {
     });
     let sections = Layout::default()
         .constraints([
-            Constraint::Length(4),
             Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(1),
         ])
         .split(inner);
+
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 editor.field.description(),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
-            Line::from("Format: 203.0.113.0/24, 223.5.5.5, 2001:db8::/32 (leave empty to clear)"),
-            Line::from("Host bits are normalized; /0 and loopback ranges are rejected."),
+            Line::from(Span::styled(
+                "Example: 203.0.113.0/24, 223.5.5.5, 2001:db8::/32 (empty clears list)",
+                Style::default().fg(LABEL),
+            )),
         ])
         .wrap(Wrap { trim: false }),
         sections[0],
     );
+
+    let validation = parse_cidr_list_input(&editor.value);
+    let (input_title, input_border, status_line) = match &validation {
+        Ok(list) if list.is_empty() => (
+            " CIDRs ✓ (empty) ".to_string(),
+            SUCCESS,
+            Line::from(Span::styled(
+                "✓ Valid (list will be cleared)",
+                Style::default().fg(SUCCESS),
+            )),
+        ),
+        Ok(list) => (
+            format!(" CIDRs ✓ ({} valid) ", list.len()),
+            SUCCESS,
+            Line::from(Span::styled(
+                format!("✓ {} normalized CIDR rule(s) ready to save", list.len()),
+                Style::default().fg(SUCCESS),
+            )),
+        ),
+        Err(error) => (
+            " CIDRs ✗ ".to_string(),
+            DANGER,
+            Line::from(Span::styled(
+                format!("✗ {}", sanitize_for_terminal(&error.to_string())),
+                Style::default().fg(DANGER),
+            )),
+        ),
+    };
+
     let input = sections[1];
     let visible_width = input.width.saturating_sub(2) as usize;
     let offset = editor
@@ -809,15 +1260,32 @@ fn draw_cidr_editor(frame: &mut Frame, area: Rect, editor: &CidrListEditor) {
     frame.render_widget(
         Paragraph::new(editor.value.as_str())
             .scroll((0, offset as u16))
-            .block(Block::default().title(" CIDRs ").borders(Borders::ALL)),
+            .block(modal_block(input_title, input_border)),
         input,
     );
     frame.render_widget(
-        Paragraph::new(
-            "Enter: save    Esc: cancel\nLeft/Right, Home/End: move    Backspace/Delete: erase",
-        )
-        .wrap(Wrap { trim: false }),
+        Paragraph::new(status_line).wrap(Wrap { trim: true }),
         sections[2],
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                keycap("Enter"),
+                Span::raw(": save  "),
+                keycap("Esc"),
+                Span::raw(": cancel  "),
+                keycap("Ctrl+U"),
+                Span::raw(": clear  "),
+                keycap("Ctrl+W"),
+                Span::raw(": del word"),
+            ]),
+            Line::from(Span::styled(
+                "Left/Right, Home/End, Ctrl+A/E: move    Backspace/Delete: erase",
+                Style::default().fg(MUTED),
+            )),
+        ])
+        .wrap(Wrap { trim: false }),
+        sections[3],
     );
     if visible_width > 0 {
         frame.set_cursor_position((input.x + 1 + (editor.cursor - offset) as u16, input.y + 1));
@@ -825,99 +1293,245 @@ fn draw_cidr_editor(frame: &mut Frame, area: Rect, editor: &CidrListEditor) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
-    let help = vec![
-        Line::from(Span::styled(
-            "Keyboard reference",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        help_line("↑/↓, j/k", "Move selection or scroll"),
-        help_line("Home/End, PgUp/PgDn", "Jump through the server list"),
-        help_line("Enter", "Connect or disconnect the selected server"),
-        help_line("/", "Filter servers by name"),
-        help_line("p", "Proxy & split-routing config (default: Bypass CN)"),
-        help_line("r", "Refresh configuration and status"),
-        help_line("o / i", "Download instructions / import configs"),
-        help_line("s", "Connection details and public IP"),
-        help_line("e", "Edit the selected config's first peer endpoint"),
-        help_line("d", "Delete after explicit confirmation"),
-        help_line("Esc", "Go back, clear search, or dismiss an error"),
-        help_line("q / Ctrl+C", "Quit"),
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    let nav_lines = vec![
+        help_line("↑/↓, j/k", "Move / scroll"),
+        help_line("g/G, Home/End", "Jump top / bottom"),
+        help_line("PgUp / PgDn", "Page server list"),
+        help_line("Tab / S-Tab", "Cycle main views"),
+        help_line("1 / 2 / 3 / 4", "Jump to view"),
+        help_line("/", "Live filter servers"),
+        help_line("Esc", "Back / clear / dismiss"),
+        help_line("q / Ctrl+C", "Safe quit"),
     ];
+    let action_lines = vec![
+        help_line("Enter", "Connect / disconnect"),
+        help_line("p", "Proxy & split routing"),
+        help_line("e", "Edit peer endpoint"),
+        help_line("s", "Tunnel status & IP"),
+        help_line("o / i", "Download / import"),
+        help_line("r", "Refresh & status"),
+        help_line("d", "Delete (with confirm)"),
+        help_line("Ctrl+A/E/U/W", "Readline editor keys"),
+    ];
+
     frame.render_widget(
-        Paragraph::new(help)
+        Paragraph::new(nav_lines)
             .wrap(Wrap { trim: false })
-            .block(Block::default().title(" Help ").borders(Borders::ALL)),
-        area,
+            .block(panel_block(" Navigation & Views ", true)),
+        columns[0],
+    );
+    frame.render_widget(
+        Paragraph::new(action_lines)
+            .wrap(Wrap { trim: false })
+            .block(panel_block(" Actions & Editing ", false)),
+        columns[1],
     );
 }
 
 fn help_line<'a>(key: &'a str, description: &'a str) -> Line<'a> {
     Line::from(vec![
-        Span::styled(format!("{key:<22}"), Style::default().fg(Color::Yellow)),
-        Span::raw(description),
+        Span::styled(
+            format!(" {key:<14}"),
+            Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(description, Style::default().fg(TEXT)),
     ])
 }
 
 fn draw_notice(frame: &mut Frame, area: Rect, app: &App) {
-    let (color, prefix) = match app.message {
-        Message::None => (MUTED, ""),
-        Message::Info(_) => (Color::Blue, "Info: "),
-        Message::Error(_) => (Color::Red, "Error: "),
-        Message::Success(_) => (Color::Green, "Success: "),
+    let line = if let Some(label) = app.operation_label() {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", spinner_glyph(app.spinner_frame)),
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(sanitize_for_terminal(label), Style::default().fg(WARNING)),
+        ])
+    } else {
+        match &app.message {
+            Message::None => Line::from(vec![
+                Span::styled(" ● ", Style::default().fg(MUTED)),
+                Span::styled(app.message.text(), Style::default().fg(LABEL)),
+                Span::styled(
+                    "  —  Tab or 1-4 switch views · ? for help",
+                    Style::default().fg(MUTED),
+                ),
+            ]),
+            Message::Info(msg) => Line::from(vec![
+                Span::styled(
+                    " ℹ ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(sanitize_for_terminal(msg), Style::default().fg(ACCENT)),
+            ]),
+            Message::Success(msg) => Line::from(vec![
+                Span::styled(
+                    " ✓ ",
+                    Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(sanitize_for_terminal(msg), Style::default().fg(SUCCESS)),
+            ]),
+            Message::Error(msg) => Line::from(vec![
+                Span::styled(
+                    " ✗ ",
+                    Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(sanitize_for_terminal(msg), Style::default().fg(DANGER)),
+                Span::styled("  (Esc to dismiss)", Style::default().fg(MUTED)),
+            ]),
+        }
     };
+
+    let border_color = match app.message {
+        Message::Error(_) if !app.is_busy() => DANGER,
+        Message::Success(_) if !app.is_busy() => SUCCESS,
+        _ if app.is_busy() => WARNING,
+        _ => MUTED,
+    };
+
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                sanitize_for_terminal(app.message.text()),
-                Style::default().fg(color),
-            ),
-        ]))
-        .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::TOP)),
+        Paragraph::new(line).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(border_color)),
+        ),
         area,
     );
 }
 
+fn keycap(key: &'static str) -> Span<'static> {
+    Span::styled(
+        key,
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )
+}
+
+fn push_shortcut(
+    spans: &mut Vec<Span<'static>>,
+    key: &'static str,
+    label: &'static str,
+    accent: Color,
+) {
+    if !spans.is_empty() {
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(
+        key,
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        format!(" {label}"),
+        Style::default().fg(LABEL),
+    ));
+}
+
 fn draw_shortcuts(frame: &mut Frame, area: Rect, app: &App) {
-    let text = if app.endpoint_editor.is_some() {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if app.endpoint_editor.is_some() {
         if app.is_busy() {
-            "Saving endpoint | please wait"
+            push_shortcut(&mut spans, "…", "Saving endpoint", WARNING);
         } else {
-            "Enter save | Esc cancel | ←→ Home/End move cursor | Backspace/Delete erase"
+            push_shortcut(&mut spans, "Enter", "save", SUCCESS);
+            push_shortcut(&mut spans, "Esc", "cancel", DANGER);
+            push_shortcut(&mut spans, "Ctrl+U", "clear", ACCENT);
+            push_shortcut(&mut spans, "Ctrl+W", "del word", ACCENT);
         }
     } else if app.cidr_editor.is_some() {
-        "Enter save | Esc cancel | ←→ Home/End move cursor | Backspace/Delete erase"
+        push_shortcut(&mut spans, "Enter", "save", SUCCESS);
+        push_shortcut(&mut spans, "Esc", "cancel", DANGER);
+        push_shortcut(&mut spans, "Ctrl+U", "clear", ACCENT);
+        push_shortcut(&mut spans, "Ctrl+W", "del word", ACCENT);
     } else if app.pending_delete.is_some() {
-        "y/Enter confirm delete | n/Esc cancel"
+        push_shortcut(&mut spans, "y/Enter", "confirm delete", DANGER);
+        push_shortcut(&mut spans, "n/Esc", "cancel", ACCENT);
+    } else if app.search_active {
+        push_shortcut(&mut spans, "Type", "filter", ACCENT);
+        push_shortcut(&mut spans, "Enter", "apply", SUCCESS);
+        push_shortcut(&mut spans, "Ctrl+U", "clear", WARNING);
+        push_shortcut(&mut spans, "Esc", "cancel", DANGER);
     } else if app.is_busy() {
-        "Background operation active | navigation and Esc remain available"
+        push_shortcut(&mut spans, "↑↓/jk", "navigate", ACCENT);
+        push_shortcut(&mut spans, "Tab", "views", ACCENT);
+        push_shortcut(&mut spans, "Esc", "back", ACCENT);
     } else {
         match app.current_screen {
             Screen::Main => {
-                "↑↓/jk nav | Enter connect | / search | p proxy | e endpoint | r refresh | o dl | i import | d del | s status | ? help | q quit"
+                let selected_up = app
+                    .selected_server()
+                    .is_some_and(|s| app.connection.contains(s) && app.connection.is_up());
+                if selected_up {
+                    push_shortcut(&mut spans, "Enter", "disconnect", WARNING);
+                } else {
+                    push_shortcut(&mut spans, "Enter", "connect", SUCCESS);
+                }
+                push_shortcut(&mut spans, "/", "search", ACCENT);
+                push_shortcut(&mut spans, "p", "proxy", ACCENT);
+                push_shortcut(&mut spans, "e", "endpoint", ACCENT);
+                push_shortcut(&mut spans, "i", "import", ACCENT);
+                push_shortcut(&mut spans, "d", "delete", DANGER);
+                push_shortcut(&mut spans, "r", "refresh", ACCENT);
+                push_shortcut(&mut spans, "?", "help", ACCENT);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
             }
-            Screen::Download => "↑↓ scroll | b open browser | i import | Esc back | q quit",
+            Screen::Download => {
+                push_shortcut(&mut spans, "↑↓/jk", "scroll", ACCENT);
+                push_shortcut(&mut spans, "b", "browser", SUCCESS);
+                push_shortcut(&mut spans, "i", "import", ACCENT);
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
+            }
             Screen::Import if app.import_configs.is_empty() => {
-                "r rescan | o download info | Esc back | q quit"
+                push_shortcut(&mut spans, "r", "rescan", ACCENT);
+                push_shortcut(&mut spans, "o", "download guide", ACCENT);
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
             }
             Screen::Import => {
-                "↑↓/jk navigate | Space toggle | a/n all/none | Enter import | r rescan | o download | Esc back | q quit"
+                push_shortcut(&mut spans, "Space", "toggle", ACCENT);
+                push_shortcut(&mut spans, "a/n", "all/none", ACCENT);
+                push_shortcut(&mut spans, "Enter", "import", SUCCESS);
+                push_shortcut(&mut spans, "r", "rescan", ACCENT);
+                push_shortcut(&mut spans, "o", "guide", ACCENT);
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
             }
-            Screen::Status => "↑↓/jk scroll | r refresh | Esc back | q quit",
+            Screen::Status => {
+                push_shortcut(&mut spans, "↑↓/jk", "scroll", ACCENT);
+                push_shortcut(&mut spans, "r", "refresh", SUCCESS);
+                push_shortcut(&mut spans, "p", "proxy", ACCENT);
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
+            }
             Screen::Proxy => {
-                "↑↓/jk select | Enter/Space change | ←→ mode | a apply live | u update CN | x built-in | Esc back | q quit"
+                push_shortcut(&mut spans, "Enter/Space", "change", ACCENT);
+                push_shortcut(&mut spans, "←→", "mode", ACCENT);
+                push_shortcut(
+                    &mut spans,
+                    "a",
+                    "apply live",
+                    if app.proxy_needs_apply() {
+                        WARNING
+                    } else {
+                        SUCCESS
+                    },
+                );
+                push_shortcut(&mut spans, "u", "update CN", ACCENT);
+                push_shortcut(&mut spans, "x", "built-in", LABEL);
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
             }
-            Screen::Help => "Esc or ? back | q quit",
+            Screen::Help => {
+                push_shortcut(&mut spans, "Esc/?", "back", ACCENT);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
+            }
         }
-    };
+    }
+
     frame.render_widget(
-        Paragraph::new(text)
-            .style(Style::default().fg(MUTED))
+        Paragraph::new(Line::from(spans))
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true }),
         area,
@@ -925,38 +1539,82 @@ fn draw_shortcuts(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_endpoint_editor(frame: &mut Frame, area: Rect, editor: &EndpointEditor, busy: bool) {
-    let popup = centered_rect(94, 13, area);
+    let popup = centered_rect(94, 14, area);
     frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Block::default()
-            .title(" Edit Endpoint ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT)),
-        popup,
-    );
+    frame.render_widget(modal_block(" Edit Endpoint ", ACCENT), popup);
     let inner = popup.inner(Margin {
         horizontal: 2,
         vertical: 1,
     });
     let sections = Layout::default()
         .constraints([
-            Constraint::Length(4),
             Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(1),
         ])
         .split(inner);
     frame.render_widget(
         Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    sanitize_for_terminal(&editor.server),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  — edits the first [Peer] (next connection)",
+                    Style::default().fg(LABEL),
+                ),
+            ]),
             Line::from(Span::styled(
-                sanitize_for_terminal(&editor.server),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                "Format: host:port or [IPv6]:port (1-65535)",
+                Style::default().fg(LABEL),
             )),
-            Line::from("Edits the first [Peer]; takes effect on the next connection."),
-            Line::from("Format: host:port or [IPv6]:port (1-65535)"),
         ])
         .wrap(Wrap { trim: false }),
         sections[0],
     );
+
+    let trimmed = editor.value.trim();
+    let (input_title, input_border, status_line) = if busy {
+        (
+            " Endpoint ".to_string(),
+            WARNING,
+            Line::from(Span::styled(
+                "Saving endpoint...",
+                Style::default().fg(WARNING),
+            )),
+        )
+    } else if trimmed.is_empty() {
+        (
+            " Endpoint ".to_string(),
+            WARNING,
+            Line::from(Span::styled(
+                "Enter a host:port address",
+                Style::default().fg(MUTED),
+            )),
+        )
+    } else {
+        match validate_endpoint(trimmed, 1) {
+            Ok(()) => (
+                " Endpoint ✓ ".to_string(),
+                SUCCESS,
+                Line::from(Span::styled(
+                    "✓ Valid endpoint",
+                    Style::default().fg(SUCCESS),
+                )),
+            ),
+            Err(error) => (
+                " Endpoint ✗ ".to_string(),
+                DANGER,
+                Line::from(Span::styled(
+                    format!("✗ {}", sanitize_for_terminal(&error.to_string())),
+                    Style::default().fg(DANGER),
+                )),
+            ),
+        }
+    };
+
     let input = sections[1];
     let visible_width = input.width.saturating_sub(2) as usize;
     let offset = editor
@@ -965,17 +1623,34 @@ fn draw_endpoint_editor(frame: &mut Frame, area: Rect, editor: &EndpointEditor, 
     frame.render_widget(
         Paragraph::new(editor.value.as_str())
             .scroll((0, offset as u16))
-            .block(Block::default().title(" Endpoint ").borders(Borders::ALL)),
+            .block(modal_block(input_title, input_border)),
         input,
     );
     frame.render_widget(
+        Paragraph::new(status_line).wrap(Wrap { trim: true }),
+        sections[2],
+    );
+    frame.render_widget(
         Paragraph::new(if busy {
-            "Saving endpoint..."
+            vec![Line::from("Saving endpoint...")]
         } else {
-            "Enter: save    Esc: cancel\nLeft/Right, Home/End: move    Backspace/Delete: erase"
+            vec![
+                Line::from(vec![
+                    keycap("Enter"),
+                    Span::raw(": save    "),
+                    keycap("Esc"),
+                    Span::raw(": cancel    "),
+                    keycap("Ctrl+U"),
+                    Span::raw(": clear"),
+                ]),
+                Line::from(Span::styled(
+                    "Left/Right, Home/End: move    Backspace/Delete: erase",
+                    Style::default().fg(MUTED),
+                )),
+            ]
         })
         .wrap(Wrap { trim: false }),
-        sections[2],
+        sections[3],
     );
     if !busy && visible_width > 0 {
         frame.set_cursor_position((input.x + 1 + (editor.cursor - offset) as u16, input.y + 1));
@@ -986,22 +1661,37 @@ fn draw_delete_confirmation(frame: &mut Frame, area: Rect, server: &str) {
     let popup = centered_rect(84, 11, area);
     frame.render_widget(Clear, popup);
     let dialog = Paragraph::new(vec![
+        Line::from(""),
         Line::from(Span::styled(
             format!("Delete configuration '{}'?", sanitize_for_terminal(server)),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from("An active interface will be disconnected first."),
-        Line::from("Press y or Enter to delete; n or Esc to cancel."),
+        Line::from(Span::styled(
+            "An active interface will be disconnected first.",
+            Style::default().fg(LABEL),
+        )),
+        Line::from(vec![
+            Span::raw("Press "),
+            Span::styled(
+                "y",
+                Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" or "),
+            Span::styled(
+                "Enter",
+                Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" to delete; "),
+            keycap("n"),
+            Span::raw(" or "),
+            keycap("Esc"),
+            Span::raw(" to cancel."),
+        ]),
     ])
     .alignment(Alignment::Center)
     .wrap(Wrap { trim: true })
-    .block(
-        Block::default()
-            .title(" Confirm delete ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Red)),
-    );
+    .block(modal_block(" Confirm delete ", DANGER));
     frame.render_widget(dialog, popup);
 }
 
@@ -1026,15 +1716,21 @@ fn centered_rect(width_percent: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn push_detail(lines: &mut Vec<Line<'static>>, label: &str, value: Option<&str>) {
-    let value = value
+fn push_aligned_detail(
+    lines: &mut Vec<Line<'static>>,
+    label: &str,
+    value: Option<&str>,
+    value_color: Color,
+) {
+    let raw = value
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("-")
         .to_owned();
-    let value = sanitize_for_terminal(&value);
+    let color = if raw == "-" { MUTED } else { value_color };
+    let sanitized = sanitize_for_terminal(&raw);
     lines.push(Line::from(vec![
-        Span::styled(format!("{label}: "), Style::default().fg(Color::Yellow)),
-        Span::styled(value, Style::default().fg(Color::White)),
+        Span::styled(format!("{label:>11}: "), Style::default().fg(LABEL)),
+        Span::styled(sanitized, Style::default().fg(color)),
     ]));
 }
 
@@ -1056,7 +1752,7 @@ fn sanitize_for_terminal(value: &str) -> String {
     let mut sanitized = String::with_capacity(value.len());
     for character in value.chars() {
         sanitized.push(if is_unsafe_terminal_character(character) {
-            '�'
+            '\u{fffd}'
         } else {
             character
         });
@@ -1209,13 +1905,11 @@ mod tests {
         );
         let rendered = buffer_text(&buffer);
 
-        // Wide glyphs occupy a continuation cell in Ratatui's buffer, so
-        // inspect them individually instead of requiring adjacent cell text.
         for character in ['香', '港', '🚀', '東', '京'] {
             assert!(rendered.contains(character));
         }
         assert!(rendered.contains(".example"));
-        assert!(rendered.contains('�'));
+        assert!(rendered.contains('\u{fffd}'));
         assert!(!rendered.contains('\u{1b}'));
         assert!(!rendered.contains('\u{202e}'));
         assert!(buffer.content.iter().all(|cell| cell
@@ -1255,6 +1949,7 @@ mod tests {
                 assert!(rendered.contains(":51820"));
             } else {
                 assert!(rendered.contains("vpn.example:51820"));
+                assert!(rendered.contains("Valid endpoint"));
             }
             let position = terminal.get_cursor_position().unwrap();
             assert!(position.x < MIN_TERMINAL_WIDTH && position.y < MIN_TERMINAL_HEIGHT);
@@ -1295,6 +1990,7 @@ mod tests {
         assert!(rendered.contains("Edit Custom Direct CIDRs"));
         assert!(rendered.contains("223.5.5.5/32"));
         assert!(rendered.contains("Enter: save"));
+        assert!(rendered.contains("normalized CIDR rule(s)"));
         let position = terminal.get_cursor_position().unwrap();
         assert!(position.x < MIN_TERMINAL_WIDTH && position.y < MIN_TERMINAL_HEIGHT);
     }
@@ -1318,7 +2014,17 @@ mod tests {
             })
             .unwrap();
         let rendered = buffer_text(terminal.backend().buffer());
-        assert!(rendered.contains("Proxy & split-routing config"));
+        assert!(rendered.contains("Navigation & Views"));
+        assert!(rendered.contains("Actions & Editing"));
+        assert!(rendered.contains("Proxy & split routing"));
         assert!(rendered.contains("q / Ctrl+C"));
+    }
+
+    #[test]
+    fn formats_large_counts_with_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(7683), "7,683");
+        assert_eq!(format_count(1_234_567), "1,234,567");
     }
 }

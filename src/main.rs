@@ -174,16 +174,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return false;
     }
 
-    if key.modifiers.intersects(
-        KeyModifiers::CONTROL
-            | KeyModifiers::ALT
-            | KeyModifiers::SUPER
-            | KeyModifiers::HYPER
-            | KeyModifiers::META,
-    ) {
-        return false;
-    }
-
     if app.endpoint_editor.is_some() {
         handle_endpoint_key(app, key);
         return false;
@@ -195,19 +185,36 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     }
 
     if app.search_active {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('u') {
+            app.clear_search_text();
+            return false;
+        }
+        if key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        ) {
+            return false;
+        }
         match key.code {
             KeyCode::Esc => app.clear_search(),
             KeyCode::Enter => app.finish_search(),
             KeyCode::Backspace => app.pop_search(),
-            KeyCode::Char(character)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.push_search(character)
-            }
+            KeyCode::Char(character) => app.push_search(character),
             _ => {}
         }
+        return false;
+    }
+
+    if key.modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    ) {
         return false;
     }
 
@@ -229,6 +236,36 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         && key.modifiers == KeyModifiers::NONE
     {
         return app.request_quit();
+    }
+
+    if key.kind == KeyEventKind::Press {
+        match key.code {
+            KeyCode::Tab => {
+                app.switch_screen_tab(true);
+                return false;
+            }
+            KeyCode::BackTab => {
+                app.switch_screen_tab(false);
+                return false;
+            }
+            KeyCode::Char('1') => {
+                app.jump_to_screen(1);
+                return false;
+            }
+            KeyCode::Char('2') => {
+                app.jump_to_screen(2);
+                return false;
+            }
+            KeyCode::Char('3') => {
+                app.jump_to_screen(3);
+                return false;
+            }
+            KeyCode::Char('4') => {
+                app.jump_to_screen(4);
+                return false;
+            }
+            _ => {}
+        }
     }
 
     match app.current_screen {
@@ -255,8 +292,8 @@ fn handle_main_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.handle_up(),
             KeyCode::Down | KeyCode::Char('j') => app.handle_down(),
-            KeyCode::Home => app.handle_home(),
-            KeyCode::End => app.handle_end(),
+            KeyCode::Home | KeyCode::Char('g') => app.handle_home(),
+            KeyCode::End | KeyCode::Char('G') => app.handle_end(),
             KeyCode::PageUp => app.handle_page_up(),
             KeyCode::PageDown => app.handle_page_down(),
             _ => {}
@@ -303,6 +340,21 @@ fn handle_endpoint_key(app: &mut App, key: KeyEvent) {
     let Some(editor) = app.endpoint_editor.as_mut() else {
         return;
     };
+    if key.modifiers == KeyModifiers::CONTROL {
+        match key.code {
+            KeyCode::Char('a') => editor.cursor = 0,
+            KeyCode::Char('e') => editor.cursor = editor.value.len(),
+            KeyCode::Char('u') => editor.clear(),
+            KeyCode::Char('w') => editor.delete_word_backward(),
+            _ => {}
+        }
+        return;
+    }
+    if key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
+        return;
+    }
     match key.code {
         KeyCode::Char(character) => editor.insert(character),
         KeyCode::Backspace => editor.backspace(),
@@ -332,6 +384,21 @@ fn handle_cidr_editor_key(app: &mut App, key: KeyEvent) {
     let Some(editor) = app.cidr_editor.as_mut() else {
         return;
     };
+    if key.modifiers == KeyModifiers::CONTROL {
+        match key.code {
+            KeyCode::Char('a') => editor.cursor = 0,
+            KeyCode::Char('e') => editor.cursor = editor.value.len(),
+            KeyCode::Char('u') => editor.clear(),
+            KeyCode::Char('w') => editor.delete_word_backward(),
+            _ => {}
+        }
+        return;
+    }
+    if key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
+        return;
+    }
     match key.code {
         KeyCode::Char(character) => editor.insert(character),
         KeyCode::Backspace => editor.backspace(),
@@ -373,8 +440,8 @@ fn handle_download_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.scroll_download_up(),
             KeyCode::Down | KeyCode::Char('j') => app.scroll_download_down(),
-            KeyCode::Home => app.scroll_download_home(),
-            KeyCode::End => app.scroll_download_end(),
+            KeyCode::Home | KeyCode::Char('g') => app.scroll_download_home(),
+            KeyCode::End | KeyCode::Char('G') => app.scroll_download_end(),
             _ => {}
         }
     }
@@ -394,6 +461,8 @@ fn handle_import_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.handle_import_up(),
             KeyCode::Down | KeyCode::Char('j') => app.handle_import_down(),
+            KeyCode::Home | KeyCode::Char('g') => app.handle_import_home(),
+            KeyCode::End | KeyCode::Char('G') => app.handle_import_end(),
             _ => {}
         }
     }
@@ -416,8 +485,8 @@ fn handle_status_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.scroll_status_up(),
             KeyCode::Down | KeyCode::Char('j') => app.scroll_status_down(),
-            KeyCode::Home => app.scroll_status_home(),
-            KeyCode::End => app.scroll_status_end(),
+            KeyCode::Home | KeyCode::Char('g') => app.scroll_status_home(),
+            KeyCode::End | KeyCode::Char('G') => app.scroll_status_end(),
             _ => {}
         }
     }

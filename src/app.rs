@@ -84,6 +84,33 @@ impl CidrListEditor {
             self.value.remove(self.cursor);
         }
     }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut start = self.cursor;
+        let bytes = self.value.as_bytes();
+        while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        while start > 0
+            && !bytes[start - 1].is_ascii_whitespace()
+            && !matches!(bytes[start - 1], b',' | b';' | b':' | b'/')
+        {
+            start -= 1;
+        }
+        if start == self.cursor && start > 0 {
+            start -= 1;
+        }
+        self.value.drain(start..self.cursor);
+        self.cursor = start;
+    }
 }
 
 pub struct EndpointEditor {
@@ -127,6 +154,33 @@ impl EndpointEditor {
         if self.cursor < self.value.len() {
             self.value.remove(self.cursor);
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut start = self.cursor;
+        let bytes = self.value.as_bytes();
+        while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        while start > 0
+            && !bytes[start - 1].is_ascii_whitespace()
+            && !matches!(bytes[start - 1], b',' | b';' | b':' | b'/')
+        {
+            start -= 1;
+        }
+        if start == self.cursor && start > 0 {
+            start -= 1;
+        }
+        self.value.drain(start..self.cursor);
+        self.cursor = start;
     }
 }
 
@@ -516,6 +570,49 @@ impl App {
         self.refresh_selected_details();
     }
 
+    pub fn clear_search_text(&mut self) {
+        self.search_query.clear();
+        self.selected_index = 0;
+        self.refresh_selected_details();
+    }
+
+    pub fn switch_screen_tab(&mut self, forward: bool) {
+        let next = match (self.current_screen, forward) {
+            (Screen::Main, true) => Screen::Proxy,
+            (Screen::Proxy, true) => Screen::Status,
+            (Screen::Status, true) => Screen::Import,
+            (Screen::Import, true) => Screen::Main,
+            (Screen::Main, false) => Screen::Import,
+            (Screen::Import, false) => Screen::Status,
+            (Screen::Status, false) => Screen::Proxy,
+            (Screen::Proxy, false) => Screen::Main,
+            (Screen::Download | Screen::Help, true) => Screen::Main,
+            (Screen::Download | Screen::Help, false) => Screen::Main,
+        };
+        self.open_screen(next);
+    }
+
+    pub fn jump_to_screen(&mut self, slot: u8) {
+        match slot {
+            1 => self.open_screen(Screen::Main),
+            2 => self.open_screen(Screen::Proxy),
+            3 => self.open_screen(Screen::Status),
+            4 => self.open_screen(Screen::Import),
+            _ => {}
+        }
+    }
+
+    fn open_screen(&mut self, screen: Screen) {
+        match screen {
+            Screen::Main => self.current_screen = Screen::Main,
+            Screen::Proxy => self.show_proxy(),
+            Screen::Status => self.show_status(),
+            Screen::Import => self.handle_import(),
+            Screen::Download => self.show_download(),
+            Screen::Help => self.current_screen = Screen::Help,
+        }
+    }
+
     pub fn handle_enter(&mut self) {
         if self.is_busy() {
             self.set_info("Another operation is already in progress");
@@ -836,6 +933,14 @@ impl App {
             .min(self.import_configs.len().saturating_sub(1));
     }
 
+    pub fn handle_import_home(&mut self) {
+        self.import_selected = 0;
+    }
+
+    pub fn handle_import_end(&mut self) {
+        self.import_selected = self.import_configs.len().saturating_sub(1);
+    }
+
     pub fn handle_toggle_check(&mut self) {
         if let Some(checked) = self.import_checked.get_mut(self.import_selected) {
             *checked = !*checked;
@@ -1065,7 +1170,9 @@ impl App {
     pub fn show_status(&mut self) {
         self.current_screen = Screen::Status;
         self.status_scroll = 0;
-        self.refresh_status_now();
+        if self.connection.server().is_some() && !self.is_busy() {
+            self.refresh_status_now();
+        }
     }
 
     pub fn refresh_status_now(&mut self) {
@@ -2026,6 +2133,14 @@ mod tests {
         editor.cursor = editor.value.len();
         editor.insert('2');
         assert_eq!(editor.value.len(), MAX_CIDR_INPUT_BYTES);
+
+        editor.value = "198.51.100.0/24, 223.5.5.5/32".into();
+        editor.cursor = editor.value.len();
+        editor.delete_word_backward();
+        assert_eq!(editor.value, "198.51.100.0/24, 223.5.5.5/");
+        editor.clear();
+        assert!(editor.value.is_empty());
+        assert_eq!(editor.cursor, 0);
     }
 
     #[test]
