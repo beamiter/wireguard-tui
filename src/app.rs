@@ -9,6 +9,7 @@ use crate::proxy::{
 };
 use crate::vpn::{VpnManager, VpnStatus};
 use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -20,7 +21,135 @@ const DETAILS_DEBOUNCE: Duration = Duration::from_millis(120);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const MAX_ENDPOINT_INPUT_BYTES: usize = 512;
 const MAX_CIDR_INPUT_BYTES: usize = 16 * 1024;
+const TRAFFIC_HISTORY_LEN: usize = 32;
 pub const PROXY_SETTINGS_ITEMS: usize = 5;
+
+#[derive(Debug, Clone, Default)]
+pub struct TrafficStats {
+    pub rx_rate_bps: u64,
+    pub tx_rate_bps: u64,
+    pub rx_history: VecDeque<u64>,
+    pub tx_history: VecDeque<u64>,
+    pub connected_since: Option<Instant>,
+    last_rx_bytes: Option<u64>,
+    last_tx_bytes: Option<u64>,
+    last_sample_at: Option<Instant>,
+}
+
+impl TrafficStats {
+    pub fn reset(&mut self) {
+        self.rx_rate_bps = 0;
+        self.tx_rate_bps = 0;
+        self.rx_history.clear();
+        self.tx_history.clear();
+        self.connected_since = None;
+        self.last_rx_bytes = None;
+        self.last_tx_bytes = None;
+        self.last_sample_at = None;
+    }
+
+    pub fn mark_connected(&mut self) {
+        if self.connected_since.is_none() {
+            self.connected_since = Some(Instant::now());
+        }
+    }
+
+    pub fn record_sample(&mut self, rx_str: &str, tx_str: &str) {
+        self.mark_connected();
+        let (Some(rx), Some(tx)) = (parse_transfer_bytes(rx_str), parse_transfer_bytes(tx_str))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if let (Some(prev_rx), Some(prev_tx), Some(prev_at)) =
+            (self.last_rx_bytes, self.last_tx_bytes, self.last_sample_at)
+        {
+            let elapsed_ms = now.duration_since(prev_at).as_millis() as u64;
+            if elapsed_ms >= 250 {
+                let rx_delta = rx.saturating_sub(prev_rx);
+                let tx_delta = tx.saturating_sub(prev_tx);
+                self.rx_rate_bps = rx_delta.saturating_mul(1000) / elapsed_ms;
+                self.tx_rate_bps = tx_delta.saturating_mul(1000) / elapsed_ms;
+                push_history(&mut self.rx_history, self.rx_rate_bps);
+                push_history(&mut self.tx_history, self.tx_rate_bps);
+                self.last_rx_bytes = Some(rx);
+                self.last_tx_bytes = Some(tx);
+                self.last_sample_at = Some(now);
+            }
+        } else {
+            self.last_rx_bytes = Some(rx);
+            self.last_tx_bytes = Some(tx);
+            self.last_sample_at = Some(now);
+        }
+    }
+
+    pub fn combined_history(&self) -> Vec<u64> {
+        self.rx_history
+            .iter()
+            .zip(self.tx_history.iter())
+            .map(|(rx, tx)| rx.saturating_add(*tx))
+            .collect()
+    }
+}
+
+fn push_history(history: &mut VecDeque<u64>, value: u64) {
+    if history.len() >= TRAFFIC_HISTORY_LEN {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
+pub fn parse_transfer_bytes(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let number: f64 = parts.next()?.parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let unit = parts.next().unwrap_or("B");
+    let multiplier: f64 = match unit {
+        "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "KB" | "kB" => 1_000.0,
+        "MB" => 1_000_000.0,
+        "GB" => 1_000_000_000.0,
+        "TB" => 1_000_000_000_000.0,
+        _ => return None,
+    };
+    Some((number * multiplier).round() as u64)
+}
+
+pub fn format_rate(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bps as f64;
+    if value >= GIB {
+        format!("{:.2} GiB/s", value / GIB)
+    } else if value >= MIB {
+        format!("{:.2} MiB/s", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB/s", value / KIB)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+pub fn format_duration(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m {seconds:02}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CidrListField {
@@ -338,8 +467,12 @@ pub struct App {
     pub import_checked: Vec<bool>,
     pub selected_details: Option<ConfigDetails>,
     pub selected_details_error: Option<String>,
+    pub details_loading: bool,
     pub search_query: String,
     pub search_active: bool,
+    pub favorites: HashSet<String>,
+    pub favorites_only: bool,
+    pub traffic: TrafficStats,
     pub download_scroll: u16,
     pub status_scroll: u16,
     pub pending_delete: Option<String>,
@@ -354,6 +487,7 @@ pub struct App {
     pub spinner_frame: usize,
     pub config_manager: ConfigManager,
     pub downloader: ConfigDownloader,
+    details_cache: HashMap<String, ConfigDetails>,
     pending_operation: Option<PendingOperation>,
     status_task: Option<JoinHandle<Result<StatusSnapshot>>>,
     details_task: Option<DetailsTask>,
@@ -392,6 +526,12 @@ impl App {
             Message::None
         };
 
+        let mut traffic = TrafficStats::default();
+        if connection.is_up() {
+            traffic.record_sample(&status.transfer_received, &status.transfer_sent);
+        }
+        let favorites: HashSet<String> = app_config.favorites.into_iter().collect();
+
         let mut app = Self {
             current_screen: Screen::Main,
             selected_index: 0,
@@ -408,8 +548,12 @@ impl App {
             import_checked: Vec::new(),
             selected_details: None,
             selected_details_error: None,
+            details_loading: false,
             search_query: String::new(),
             search_active: false,
+            favorites,
+            favorites_only: false,
+            traffic,
             download_scroll: 0,
             status_scroll: 0,
             pending_delete: None,
@@ -424,6 +568,7 @@ impl App {
             spinner_frame: 0,
             config_manager,
             downloader: ConfigDownloader::new(),
+            details_cache: HashMap::new(),
             pending_operation: None,
             status_task: None,
             details_task: None,
@@ -486,15 +631,126 @@ impl App {
             .map(|operation| operation.label.as_str())
     }
 
-    pub fn visible_server_indices(&self) -> Vec<usize> {
-        let query = self.search_query.trim().to_ascii_lowercase();
+    pub fn is_favorite(&self, server: &str) -> bool {
+        self.favorites.contains(server)
+    }
+
+    pub fn favorites_count(&self) -> usize {
         self.servers
             .iter()
-            .enumerate()
-            .filter_map(|(index, server)| {
-                (query.is_empty() || server.to_ascii_lowercase().contains(&query)).then_some(index)
-            })
-            .collect()
+            .filter(|server| self.favorites.contains(server.as_str()))
+            .count()
+    }
+
+    pub fn visible_server_indices(&self) -> Vec<usize> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let mut pinned = Vec::new();
+        let mut regular = Vec::new();
+        for (index, server) in self.servers.iter().enumerate() {
+            let is_fav = self.favorites.contains(server.as_str());
+            if self.favorites_only && !is_fav {
+                continue;
+            }
+            if !query.is_empty() && !server.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            if is_fav {
+                pinned.push(index);
+            } else {
+                regular.push(index);
+            }
+        }
+        pinned.extend(regular);
+        pinned
+    }
+
+    pub fn toggle_favorite(&mut self) {
+        let Some(server) = self.selected_server().map(str::to_owned) else {
+            self.set_error("No server is selected");
+            return;
+        };
+        let added = if self.favorites.contains(&server) {
+            self.favorites.remove(&server);
+            false
+        } else {
+            self.favorites.insert(server.clone());
+            true
+        };
+        if let Err(error) = self.save_app_config() {
+            // Roll back in-memory state if persistence failed.
+            if added {
+                self.favorites.remove(&server);
+            } else {
+                self.favorites.insert(server);
+            }
+            self.set_error(format!("Failed to save favorites: {error:#}"));
+            return;
+        }
+        // Keep selection anchored on the toggled server when it remains visible.
+        let visible = self.visible_server_indices();
+        if let Some(pos) = visible
+            .iter()
+            .position(|idx| self.servers.get(*idx).is_some_and(|s| s == &server))
+        {
+            self.selected_index = pos;
+        } else {
+            self.selected_index = self.selected_index.min(visible.len().saturating_sub(1));
+        }
+        self.refresh_selected_details();
+        if added {
+            self.set_success(format!("Pinned {server} to favorites"));
+        } else {
+            self.set_info(format!("Removed {server} from favorites"));
+        }
+    }
+
+    pub fn toggle_favorites_filter(&mut self) {
+        self.favorites_only = !self.favorites_only;
+        self.selected_index = 0;
+        self.refresh_selected_details();
+        if self.favorites_only {
+            self.set_info(format!(
+                "Showing favorites only ({} starred)",
+                self.favorites_count()
+            ));
+        } else {
+            self.set_info("Showing all servers");
+        }
+    }
+
+    pub fn jump_to_connected(&mut self) {
+        let Some(active) = self.connection.server().map(str::to_owned) else {
+            self.set_info("No active WireGuard connection to locate");
+            return;
+        };
+        if !self
+            .visible_server_indices()
+            .iter()
+            .any(|idx| self.servers.get(*idx).is_some_and(|name| name == &active))
+        {
+            self.search_active = false;
+            self.search_query.clear();
+            self.favorites_only = false;
+        }
+        self.select_connected_server();
+        self.refresh_selected_details();
+        self.set_info(format!("Jumped to active server {active}"));
+    }
+
+    pub fn disconnect_active(&mut self) {
+        if self.is_busy() {
+            self.set_info("Wait for the current operation to finish");
+            return;
+        }
+        let Some(server) = self.connection.server().map(str::to_owned) else {
+            self.set_info("No active WireGuard connection to disconnect");
+            return;
+        };
+        if !self.connection.is_up() {
+            self.set_info("Connection is not active");
+            return;
+        }
+        self.start_disconnect(server);
     }
 
     pub fn selected_server(&self) -> Option<&str> {
@@ -1437,11 +1693,18 @@ impl App {
         self.proxy_config.uses_split_routing() != self.routing_runtime.is_split_active()
     }
 
-    fn persist_proxy_config(&mut self, action: &str) {
+    fn save_app_config(&self) -> Result<()> {
+        let mut favorites: Vec<String> = self.favorites.iter().cloned().collect();
+        favorites.sort_by_key(|name| name.to_ascii_lowercase());
         let app_config = AppConfig {
+            favorites,
             proxy: self.proxy_config.clone(),
         };
-        if let Err(error) = self.config_manager.save_config(&app_config) {
+        self.config_manager.save_config(&app_config)
+    }
+
+    fn persist_proxy_config(&mut self, action: &str) {
+        if let Err(error) = self.save_app_config() {
             self.set_error(format!("Failed to save proxy settings: {error:#}"));
             return;
         }
@@ -1608,6 +1871,9 @@ impl App {
                     ConnectionState::Connected(server.clone())
                 };
                 self.status = status;
+                self.traffic.reset();
+                self.traffic
+                    .record_sample(&self.status.transfer_received, &self.status.transfer_sent);
                 self.status_stale = status_error.is_some();
                 self.status_error = status_error;
                 self.status_poll_failed = false;
@@ -1630,6 +1896,7 @@ impl App {
                 self.routing_runtime = routing_runtime;
                 self.last_routing_report = None;
                 self.proxy_dirty = false;
+                self.traffic.reset();
                 let remaining = Self::format_active_set(&active_interfaces);
                 let all_disconnected = active_interfaces.is_empty();
                 self.reconcile_active_interfaces(active_interfaces);
@@ -1647,10 +1914,12 @@ impl App {
                 active_interfaces,
                 routing_runtime,
             } => {
+                self.details_cache.remove(&server);
                 if let Some(runtime) = routing_runtime {
                     self.routing_runtime = runtime;
                     self.last_routing_report = None;
                     self.proxy_dirty = false;
+                    self.traffic.reset();
                 }
                 let refresh_error = match servers {
                     Ok(servers) => {
@@ -1683,6 +1952,7 @@ impl App {
                 let failure_count = report.failures.len();
                 let refresh_failed = match servers {
                     Ok(servers) => {
+                        self.details_cache.clear();
                         self.replace_servers(servers);
                         false
                     }
@@ -1706,6 +1976,7 @@ impl App {
                 }
             }
             OperationOutput::Refreshed(servers) => {
+                self.details_cache.clear();
                 self.replace_servers(servers);
                 self.set_success("Configuration list refreshed");
             }
@@ -1715,11 +1986,13 @@ impl App {
             }
             OperationOutput::EndpointSaved { server, details } => {
                 self.endpoint_editor = None;
+                self.details_cache.insert(server.clone(), details.clone());
                 if self.selected_server() == Some(server.as_str()) {
                     if let Some(task) = self.details_task.take() {
                         task.task.abort();
                     }
                     self.details_request = None;
+                    self.details_loading = false;
                     self.selected_details = Some(details);
                     self.selected_details_error = None;
                 }
@@ -1764,7 +2037,12 @@ impl App {
                 ip,
                 routing_runtime,
             } => {
+                if self.connection.server() != Some(server.as_str()) {
+                    self.traffic.reset();
+                }
                 self.connection = ConnectionState::Connected(server);
+                self.traffic
+                    .record_sample(&status.transfer_received, &status.transfer_sent);
                 self.status = status;
                 self.current_ip = ip;
                 self.routing_runtime = routing_runtime;
@@ -1826,6 +2104,7 @@ impl App {
                 if let Some(server) = snapshot.managed_server {
                     if self.connection.server() != Some(server.as_str()) {
                         self.current_ip = None;
+                        self.traffic.reset();
                     }
                     self.connection = if snapshot.status_error.is_some() {
                         ConnectionState::Degraded(server)
@@ -1833,6 +2112,8 @@ impl App {
                         ConnectionState::Connected(server)
                     };
                     if let Some(status) = snapshot.status {
+                        self.traffic
+                            .record_sample(&status.transfer_received, &status.transfer_sent);
                         self.status = status;
                     }
                     self.status_stale = snapshot.status_error.is_some();
@@ -1843,6 +2124,7 @@ impl App {
                     self.current_ip = None;
                     self.last_routing_report = None;
                     self.proxy_dirty = false;
+                    self.traffic.reset();
                     self.status_stale = false;
                     self.status_error = None;
                 } else {
@@ -1852,6 +2134,7 @@ impl App {
                     self.connection = ConnectionState::Ambiguous(snapshot.active_interfaces);
                     self.status = VpnStatus::default();
                     self.current_ip = None;
+                    self.traffic.reset();
                     self.status_stale = true;
                 }
                 self.status_poll_failed = false;
@@ -2012,11 +2295,21 @@ impl App {
             self.selected_details = None;
             self.selected_details_error = None;
             self.details_request = None;
+            self.details_loading = false;
             return;
         };
 
+        if let Some(cached) = self.details_cache.get(&server) {
+            self.selected_details = Some(cached.clone());
+            self.selected_details_error = None;
+            self.details_request = None;
+            self.details_loading = false;
+            return;
+        }
+
         self.selected_details = None;
         self.selected_details_error = None;
+        self.details_loading = true;
         self.details_request = Some((server, Instant::now()));
     }
 
@@ -2047,8 +2340,12 @@ impl App {
         }
 
         let details = self.details_task.take().expect("details task exists");
+        let outcome = details.task.await;
+        if let Ok(Ok(ref config)) = outcome {
+            self.details_cache
+                .insert(details.server.clone(), config.clone());
+        }
         if self.selected_server() != Some(details.server.as_str()) {
-            let _ = details.task.await;
             return;
         }
 
@@ -2059,8 +2356,9 @@ impl App {
         {
             self.details_request = None;
         }
+        self.details_loading = false;
 
-        match details.task.await {
+        match outcome {
             Ok(Ok(config)) => {
                 self.selected_details = Some(config);
                 self.selected_details_error = None;
@@ -2195,5 +2493,38 @@ mod tests {
         let reversed = vec!["wg1".to_string(), "wg0".to_string()];
         assert!(App::same_active_set(&first, &reversed));
         assert!(!App::same_active_set(&first, &["wg0".to_string()]));
+    }
+
+    #[test]
+    fn parses_wireguard_transfer_units_and_formats_rates_and_durations() {
+        assert_eq!(super::parse_transfer_bytes("512 B"), Some(512));
+        assert_eq!(super::parse_transfer_bytes("1.50 KiB"), Some(1536));
+        assert_eq!(
+            super::parse_transfer_bytes("2.00 MiB"),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(
+            super::parse_transfer_bytes("1.00 GiB"),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(super::parse_transfer_bytes("invalid"), None);
+        assert_eq!(super::parse_transfer_bytes("-5 MiB"), None);
+
+        assert_eq!(super::format_rate(512), "512 B/s");
+        assert_eq!(super::format_rate(2048), "2.0 KiB/s");
+        assert_eq!(super::format_rate(2 * 1024 * 1024), "2.00 MiB/s");
+
+        assert_eq!(
+            super::format_duration(std::time::Duration::from_secs(9)),
+            "9s"
+        );
+        assert_eq!(
+            super::format_duration(std::time::Duration::from_secs(125)),
+            "2m 05s"
+        );
+        assert_eq!(
+            super::format_duration(std::time::Duration::from_secs(3661)),
+            "1h 01m 01s"
+        );
     }
 }

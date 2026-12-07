@@ -1,4 +1,7 @@
-use crate::app::{App, CidrListEditor, ConnectionState, EndpointEditor, Message, Screen};
+use crate::app::{
+    format_duration, format_rate, App, CidrListEditor, ConnectionState, EndpointEditor, Message,
+    Screen,
+};
 use crate::config::{parse_cidr_list_input, validate_endpoint, ConfigDetails, ProxyMode};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
@@ -6,7 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
+        ScrollbarOrientation, ScrollbarState, Sparkline, Wrap,
     },
     Frame,
 };
@@ -178,9 +181,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         )
     };
 
-    let left_spans = vec![
+    let wide = inner.width >= 96;
+    let mut left_spans = vec![
         Span::styled(
-            " WG-TUI ",
+            if wide { " WG-TUI " } else { " WG " },
             Style::default()
                 .fg(Color::Black)
                 .bg(ACCENT)
@@ -194,13 +198,31 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw(" "),
         Span::styled(proxy_badge, proxy_style),
     ];
+    if wide {
+        if let Some(ip) = app.current_ip.as_deref() {
+            left_spans.push(Span::raw(" "));
+            left_spans.push(Span::styled(
+                format!("IP:{}", sanitize_for_terminal(ip)),
+                Style::default().fg(LABEL),
+            ));
+        }
+    }
 
-    let tabs = [
-        ("1", "Servers", Screen::Main),
-        ("2", "Proxy", Screen::Proxy),
-        ("3", "Status", Screen::Status),
-        ("4", "Import", Screen::Import),
-    ];
+    let tabs = if wide {
+        [
+            ("1", "Servers", Screen::Main),
+            ("2", "Proxy", Screen::Proxy),
+            ("3", "Status", Screen::Status),
+            ("4", "Import", Screen::Import),
+        ]
+    } else {
+        [
+            ("1", "Srv", Screen::Main),
+            ("2", "Prx", Screen::Proxy),
+            ("3", "Sta", Screen::Status),
+            ("4", "Imp", Screen::Import),
+        ]
+    };
     let mut right_spans = Vec::with_capacity(tabs.len() * 3);
     for (index, (key, name, screen)) in tabs.iter().enumerate() {
         if index > 0 {
@@ -221,7 +243,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let tabs_width = 36_u16;
+    let tabs_width = if wide { 36_u16 } else { 26_u16 };
     let header_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(20), Constraint::Length(tabs_width)])
@@ -247,10 +269,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
     let visible = app.visible_server_indices();
     let show_search_bar = app.search_active || !app.search_query.is_empty();
-    let title = if app.search_query.is_empty() {
-        format!(" Servers ({}) ", app.servers.len())
-    } else {
+    let fav_count = app.favorites_count();
+    let title = if app.favorites_only {
+        format!(" ★ Favorites ({}/{}) ", visible.len(), fav_count)
+    } else if !app.search_query.is_empty() {
         format!(" Servers ({}/{}) ", visible.len(), app.servers.len())
+    } else if fav_count > 0 {
+        format!(" Servers ({} · ★{fav_count}) ", app.servers.len())
+    } else {
+        format!(" Servers ({}) ", app.servers.len())
     };
 
     let list_block = panel_block(title, !app.search_active);
@@ -296,7 +323,28 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     if visible.is_empty() {
-        let text = if app.search_query.is_empty() {
+        let text = if app.favorites_only && app.search_query.is_empty() {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "No starred servers yet",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("Press "),
+                    keycap("F"),
+                    Span::raw(" or "),
+                    keycap("Esc"),
+                    Span::raw(" to show all servers,"),
+                ]),
+                Line::from(vec![
+                    Span::raw("then press "),
+                    keycap("f"),
+                    Span::raw(" to star favorites."),
+                ]),
+            ]
+        } else if app.search_query.is_empty() {
             vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -340,6 +388,7 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let search_filter = app.search_query.trim();
     let items: Vec<ListItem> = visible
         .iter()
         .filter_map(|index| app.servers.get(*index))
@@ -350,6 +399,7 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
                     if active == server
             );
             let is_active = app.connection.contains(server) && app.connection.is_up();
+            let is_fav = app.is_favorite(server);
             let (marker, marker_color, name_style, suffix) = if is_connecting {
                 (
                     spinner_glyph(app.spinner_frame),
@@ -367,10 +417,15 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 ("○", MUTED, Style::default().fg(TEXT), None)
             };
-            let mut spans = vec![
-                Span::styled(format!(" {marker} "), Style::default().fg(marker_color)),
-                Span::styled(sanitize_for_terminal(server), name_style),
-            ];
+            let mut spans = vec![Span::styled(
+                format!(" {marker} "),
+                Style::default().fg(marker_color),
+            )];
+            if is_fav {
+                spans.push(Span::styled("★ ", Style::default().fg(WARNING)));
+            }
+            let sanitized = sanitize_for_terminal(server);
+            spans.extend(highlight_match_spans(&sanitized, search_filter, name_style));
             if let Some((badge, style)) = suffix {
                 spans.push(Span::styled(badge, style));
             }
@@ -428,18 +483,29 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
+    let rx_with_rate = format_transfer_with_rate(
+        non_empty(&app.status.transfer_received),
+        app.traffic.rx_rate_bps,
+    );
+    let tx_with_rate = format_transfer_with_rate(
+        non_empty(&app.status.transfer_sent),
+        app.traffic.tx_rate_bps,
+    );
     let live = (app.connection.server() == Some(server) && app.connection.is_up()).then_some(
         LiveDetails {
             stale: app.status_stale,
             handshake: non_empty(&app.status.latest_handshake),
-            received: non_empty(&app.status.transfer_received),
-            sent: non_empty(&app.status.transfer_sent),
+            received: rx_with_rate.as_deref(),
+            sent: tx_with_rate.as_deref(),
             public_ip: app.current_ip.as_deref(),
         },
     );
     let proxy_label = proxy_inline_summary(app);
     let lines = build_details_lines(
         server,
+        app.is_favorite(server),
+        app.details_loading,
+        app.spinner_frame,
         app.selected_details.as_ref(),
         app.selected_details_error.as_deref(),
         live,
@@ -447,6 +513,47 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     render_details(frame, area, lines);
+}
+
+fn format_transfer_with_rate(total: Option<&str>, rate_bps: u64) -> Option<String> {
+    let total = total?;
+    if rate_bps > 0 {
+        Some(format!("{total} ({})", format_rate(rate_bps)))
+    } else {
+        Some(total.to_string())
+    }
+}
+
+fn highlight_match_spans(text: &str, query: &str, base_style: Style) -> Vec<Span<'static>> {
+    if query.is_empty() {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+    let query_lower = query.to_ascii_lowercase();
+    let text_lower = text.to_ascii_lowercase();
+    if text_lower.len() != text.len() {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+    let Some(start) = text_lower.find(&query_lower) else {
+        return vec![Span::styled(text.to_string(), base_style)];
+    };
+    let end = start + query_lower.len();
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+    let mut spans = Vec::with_capacity(3);
+    if start > 0 {
+        spans.push(Span::styled(text[..start].to_string(), base_style));
+    }
+    spans.push(Span::styled(
+        text[start..end].to_string(),
+        base_style
+            .fg(WARNING)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+    ));
+    if end < text.len() {
+        spans.push(Span::styled(text[end..].to_string(), base_style));
+    }
+    spans
 }
 
 fn proxy_inline_summary(app: &App) -> String {
@@ -481,23 +588,28 @@ struct LiveDetails<'a> {
     public_ip: Option<&'a str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_details_lines(
     server: &str,
+    is_favorite: bool,
+    loading: bool,
+    spinner_frame: usize,
     details: Option<&ConfigDetails>,
     details_error: Option<&str>,
     live: Option<LiveDetails<'_>>,
     proxy_summary: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let mut header_spans = vec![
-        Span::styled(
-            if live.is_some() { "● " } else { "○ " },
-            Style::default().fg(if live.is_some() { SUCCESS } else { MUTED }),
-        ),
-        Span::styled(
-            sanitize_for_terminal(server),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut header_spans = vec![Span::styled(
+        if live.is_some() { "● " } else { "○ " },
+        Style::default().fg(if live.is_some() { SUCCESS } else { MUTED }),
+    )];
+    if is_favorite {
+        header_spans.push(Span::styled("★ ", Style::default().fg(WARNING)));
+    }
+    header_spans.push(Span::styled(
+        sanitize_for_terminal(server),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    ));
     if let Some(live) = live {
         header_spans.push(Span::raw("  "));
         header_spans.push(Span::styled(
@@ -543,6 +655,11 @@ fn build_details_lines(
         lines.push(Line::from(Span::styled(
             format!("Config unavailable: {}", sanitize_for_terminal(error)),
             Style::default().fg(DANGER),
+        )));
+    } else if loading {
+        lines.push(Line::from(Span::styled(
+            format!(" {} Loading configuration…", spinner_glyph(spinner_frame)),
+            Style::default().fg(MUTED),
         )));
     }
     if let Some(proxy) = proxy_summary {
@@ -899,6 +1016,19 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         columns[0],
     );
 
+    let rx_display = format_transfer_with_rate(
+        non_empty(&app.status.transfer_received),
+        app.traffic.rx_rate_bps,
+    );
+    let tx_display = format_transfer_with_rate(
+        non_empty(&app.status.transfer_sent),
+        app.traffic.tx_rate_bps,
+    );
+    let session_display = app
+        .traffic
+        .connected_since
+        .map(|since| format_duration(since.elapsed()));
+
     let mut peer_lines = Vec::new();
     push_aligned_detail(
         &mut peer_lines,
@@ -914,34 +1044,56 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     );
     push_aligned_detail(
         &mut peer_lines,
-        "Received",
-        non_empty(&app.status.transfer_received),
-        SUCCESS,
-    );
-    push_aligned_detail(
-        &mut peer_lines,
-        "Sent",
-        non_empty(&app.status.transfer_sent),
+        "Session",
+        session_display.as_deref(),
         ACCENT,
     );
+    push_aligned_detail(&mut peer_lines, "Received", rx_display.as_deref(), SUCCESS);
+    push_aligned_detail(&mut peer_lines, "Sent", tx_display.as_deref(), ACCENT);
     let public_key = non_empty(&app.status.public_key).map(shorten_key);
     push_aligned_detail(&mut peer_lines, "Public key", public_key.as_deref(), LABEL);
-    if !app.connection.is_up() {
-        peer_lines.push(Line::from(""));
-        peer_lines.push(Line::from(vec![
-            Span::raw(" Press "),
-            keycap("1"),
-            Span::raw(" to pick a server and "),
-            keycap("Enter"),
-            Span::raw(" to connect."),
-        ]));
+
+    if app.connection.is_up() && columns[1].height >= 12 {
+        let right_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(8), Constraint::Min(4)])
+            .split(columns[1]);
+        frame.render_widget(
+            Paragraph::new(peer_lines)
+                .wrap(Wrap { trim: false })
+                .block(panel_block(" Peer & Transfer ", false)),
+            right_split[0],
+        );
+        let history = app.traffic.combined_history();
+        let spark_data: Vec<u64> = if history.is_empty() { vec![0] } else { history };
+        let spark_title = format!(
+            " Activity (↓ {} · ↑ {}) ",
+            format_rate(app.traffic.rx_rate_bps),
+            format_rate(app.traffic.tx_rate_bps)
+        );
+        let sparkline = Sparkline::default()
+            .block(panel_block(spark_title, false))
+            .data(&spark_data)
+            .style(Style::default().fg(SUCCESS));
+        frame.render_widget(sparkline, right_split[1]);
+    } else {
+        if !app.connection.is_up() {
+            peer_lines.push(Line::from(""));
+            peer_lines.push(Line::from(vec![
+                Span::raw(" Press "),
+                keycap("1"),
+                Span::raw(" to pick a server and "),
+                keycap("Enter"),
+                Span::raw(" to connect."),
+            ]));
+        }
+        frame.render_widget(
+            Paragraph::new(peer_lines)
+                .wrap(Wrap { trim: false })
+                .block(panel_block(" Peer & Transfer ", false)),
+            columns[1],
+        );
     }
-    frame.render_widget(
-        Paragraph::new(peer_lines)
-            .wrap(Wrap { trim: false })
-            .block(panel_block(" Peer & Transfer ", false)),
-        columns[1],
-    );
 
     if let Some(error) = &app.status_error {
         let diag = Paragraph::new(Line::from(vec![
@@ -958,10 +1110,17 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_proxy(frame: &mut Frame, area: Rect, app: &App) {
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(6)])
-        .split(area);
+    let sections = if area.width >= 116 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(7), Constraint::Min(6)])
+            .split(area)
+    };
 
     let mode_spans = |selected: ProxyMode| -> Vec<Span<'static>> {
         let modes = [
@@ -1305,11 +1464,14 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         help_line("Tab / S-Tab", "Cycle main views"),
         help_line("1 / 2 / 3 / 4", "Jump to view"),
         help_line("/", "Live filter servers"),
+        help_line("f / F", "Star / favorites only"),
+        help_line("c", "Jump to active server"),
         help_line("Esc", "Back / clear / dismiss"),
         help_line("q / Ctrl+C", "Safe quit"),
     ];
     let action_lines = vec![
-        help_line("Enter", "Connect / disconnect"),
+        help_line("Enter / Space", "Connect / disconnect"),
+        help_line("D", "Disconnect active"),
         help_line("p", "Proxy & split routing"),
         help_line("e", "Edit peer endpoint"),
         help_line("s", "Tunnel status & IP"),
@@ -1470,11 +1632,11 @@ fn draw_shortcuts(frame: &mut Frame, area: Rect, app: &App) {
                     push_shortcut(&mut spans, "Enter", "connect", SUCCESS);
                 }
                 push_shortcut(&mut spans, "/", "search", ACCENT);
+                push_shortcut(&mut spans, "f", "star", WARNING);
                 push_shortcut(&mut spans, "p", "proxy", ACCENT);
                 push_shortcut(&mut spans, "e", "endpoint", ACCENT);
                 push_shortcut(&mut spans, "i", "import", ACCENT);
                 push_shortcut(&mut spans, "d", "delete", DANGER);
-                push_shortcut(&mut spans, "r", "refresh", ACCENT);
                 push_shortcut(&mut spans, "?", "help", ACCENT);
                 push_shortcut(&mut spans, "q", "quit", MUTED);
             }
@@ -1503,6 +1665,9 @@ fn draw_shortcuts(frame: &mut Frame, area: Rect, app: &App) {
                 push_shortcut(&mut spans, "↑↓/jk", "scroll", ACCENT);
                 push_shortcut(&mut spans, "r", "refresh", SUCCESS);
                 push_shortcut(&mut spans, "p", "proxy", ACCENT);
+                if app.connection.is_up() {
+                    push_shortcut(&mut spans, "D", "disconnect", WARNING);
+                }
                 push_shortcut(&mut spans, "Esc", "back", LABEL);
                 push_shortcut(&mut spans, "q", "quit", MUTED);
             }
@@ -1818,6 +1983,9 @@ mod tests {
                     panels[1],
                     build_details_lines(
                         server,
+                        false,
+                        false,
+                        0,
                         Some(details),
                         None,
                         Some(live),
@@ -2026,5 +2194,20 @@ mod tests {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(7683), "7,683");
         assert_eq!(format_count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn highlights_case_insensitive_search_matches_cleanly() {
+        let base = Style::default().fg(TEXT);
+        let spans = highlight_match_spans("str-jp301", "JP", base);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].content, "str-");
+        assert_eq!(spans[1].content, "jp");
+        assert_eq!(spans[2].content, "301");
+        assert_eq!(spans[1].style.fg, Some(WARNING));
+
+        let no_match = highlight_match_spans("str-us01", "jp", base);
+        assert_eq!(no_match.len(), 1);
+        assert_eq!(no_match[0].content, "str-us01");
     }
 }

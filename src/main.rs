@@ -304,9 +304,14 @@ fn handle_main_key(app: &mut App, key: KeyEvent) {
         return;
     }
     match key.code {
-        KeyCode::Enter => app.handle_enter(),
+        KeyCode::Enter | KeyCode::Char(' ') => app.handle_enter(),
         KeyCode::Esc if !app.search_query.is_empty() => app.clear_search(),
+        KeyCode::Esc if app.favorites_only => app.toggle_favorites_filter(),
         KeyCode::Esc => app.dismiss_message(),
+        KeyCode::Char('f') => app.toggle_favorite(),
+        KeyCode::Char('F') => app.toggle_favorites_filter(),
+        KeyCode::Char('c') => app.jump_to_connected(),
+        KeyCode::Char('D') => app.disconnect_active(),
         KeyCode::Char('o') => app.show_download(),
         KeyCode::Char('i') => app.handle_import(),
         KeyCode::Char('d') => app.request_delete(),
@@ -494,6 +499,8 @@ fn handle_status_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => app.current_screen = Screen::Main,
             KeyCode::Char('r') => app.refresh_status_now(),
+            KeyCode::Char('p') => app.show_proxy(),
+            KeyCode::Char('D') => app.disconnect_active(),
             _ => {}
         }
     }
