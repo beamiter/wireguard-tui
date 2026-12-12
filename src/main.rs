@@ -2,6 +2,7 @@ mod app;
 mod commands;
 mod config;
 mod download;
+mod import;
 mod proxy;
 mod ui;
 mod vpn;
@@ -11,7 +12,10 @@ use app::{App, Screen};
 use commands::CommandExecutor;
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -65,15 +69,29 @@ async fn run(mut app: App) -> Result<()> {
     let mut session = TerminalSession::enter()?;
 
     let loop_result = async {
+        let mut redraw = true;
+        let mut last_session_second = None;
         loop {
             if signals.received() {
                 break;
             }
-            session.terminal.draw(|frame| ui::draw(frame, &app))?;
+            let session_second = if app.current_screen == Screen::Status {
+                app.traffic
+                    .connected_since
+                    .map(|since| since.elapsed().as_secs())
+            } else {
+                None
+            };
+            if redraw || session_second != last_session_second {
+                session.terminal.draw(|frame| ui::draw(frame, &app))?;
+                last_session_second = session_second;
+            }
 
-            if event::poll(Duration::from_millis(80))? {
+            redraw = event::poll(Duration::from_millis(80))?;
+            if redraw {
                 match event::read()? {
                     Event::Key(key) if handle_key(&mut app, key) => break,
+                    Event::Paste(text) if layout_visible() => app.handle_paste(&text),
                     Event::Key(_)
                     | Event::Mouse(_)
                     | Event::Paste(_)
@@ -83,7 +101,7 @@ async fn run(mut app: App) -> Result<()> {
                 }
             }
 
-            app.tick().await;
+            redraw |= app.tick().await;
         }
 
         Ok(())
@@ -137,6 +155,10 @@ impl Drop for TerminationSignals {
     }
 }
 
+fn layout_visible() -> bool {
+    crossterm::terminal::size().is_ok_and(|(width, height)| ui::supports_layout(width, height))
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if key.kind == KeyEventKind::Release {
         return false;
@@ -146,9 +168,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return app.request_quit();
     }
 
-    let layout_visible =
-        crossterm::terminal::size().is_ok_and(|(width, height)| ui::supports_layout(width, height));
-    if !layout_visible {
+    if !layout_visible() {
         if key.kind == KeyEventKind::Press
             && key.code == KeyCode::Char('q')
             && key.modifiers == KeyModifiers::NONE
@@ -461,25 +481,35 @@ fn handle_download_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_import_key(app: &mut App, key: KeyEvent) {
-    let navigation = matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat);
-    if navigation {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => app.handle_import_up(),
-            KeyCode::Down | KeyCode::Char('j') => app.handle_import_down(),
-            KeyCode::Home | KeyCode::Char('g') => app.handle_import_home(),
-            KeyCode::End | KeyCode::Char('G') => app.handle_import_end(),
-            _ => {}
-        }
-    }
     if key.kind == KeyEventKind::Press {
         match key.code {
             KeyCode::Esc => app.current_screen = Screen::Main,
-            KeyCode::Char(' ') => app.handle_toggle_check(),
-            KeyCode::Enter => app.handle_import_selected(),
-            KeyCode::Char('a') => app.set_all_imports(true),
-            KeyCode::Char('n') => app.set_all_imports(false),
-            KeyCode::Char('r') => app.handle_import(),
+            KeyCode::Char('r') => app.rescan_imports(),
             KeyCode::Char('o') => app.show_download(),
+            _ => {}
+        }
+    }
+    if app.scanning_imports() || app.import_scan_error.is_some() {
+        return;
+    }
+    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.imports.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.imports.move_by(1),
+            KeyCode::Home | KeyCode::Char('g') => app.imports.move_by(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => app.imports.move_by(isize::MAX),
+            KeyCode::PageUp => app.imports.move_by(-10),
+            KeyCode::PageDown => app.imports.move_by(10),
+            KeyCode::Right => app.imports.detail_page = app.imports.detail_page.wrapping_add(1),
+            _ => {}
+        }
+    }
+    if key.kind == KeyEventKind::Press && !app.is_busy() {
+        match key.code {
+            KeyCode::Char(' ') => app.imports.toggle(),
+            KeyCode::Enter => app.handle_import_selected(),
+            KeyCode::Char('a') => app.imports.set_all(true),
+            KeyCode::Char('n') => app.imports.set_all(false),
             _ => {}
         }
     }
@@ -514,7 +544,7 @@ impl TerminalSession {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
             restore_terminal();
             return Err(error.into());
         }
@@ -539,7 +569,11 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -559,5 +593,10 @@ fn install_panic_hook() {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
 }

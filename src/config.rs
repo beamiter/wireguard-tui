@@ -887,6 +887,16 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        // App state tests must never resolve user or system configuration paths.
+        Self {
+            config_dir: "/dev/null/app".into(),
+            config_path: "/dev/null/app/config.toml".into(),
+            wg_config_dir: "/dev/null/wireguard".into(),
+        }
+    }
+
     pub fn new() -> Result<Self> {
         let proj_dirs = ProjectDirs::from("org", "wireguard", "wireguard-tui")
             .ok_or_else(|| anyhow!("Failed to get project directories"))?;

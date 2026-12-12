@@ -14,6 +14,7 @@ mod config;
 mod commands {
     use anyhow::Result;
     use std::fs;
+    use std::io::Write;
     use std::path::Path;
 
     pub struct CommandExecutor;
@@ -26,7 +27,8 @@ mod commands {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(target, contents)?;
+            // Mirror the production installer's refusal to overwrite a target.
+            fs::File::create_new(target)?.write_all(contents)?;
             Ok(())
         }
 
@@ -70,7 +72,10 @@ mod commands {
 #[allow(dead_code)]
 mod download;
 
-use download::{ConfigDownloader, ImportReport, MAX_DISCOVERED_CONFIGS, MAX_WIREGUARD_CONFIG_SIZE};
+use download::{
+    ConfigDownloader, ImportCandidate, ImportReport, MAX_DISCOVERED_CONFIGS,
+    MAX_WIREGUARD_CONFIG_SIZE,
+};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -190,6 +195,7 @@ fn assert_send<T: Send>() {}
 #[test]
 fn import_results_can_cross_a_blocking_task_boundary() {
     assert_send::<ConfigDownloader>();
+    assert_send::<ImportCandidate>();
     assert_send::<ImportReport>();
 }
 
@@ -223,6 +229,175 @@ fn scans_only_safe_regular_candidates_in_an_explicit_directory() {
     let found = downloader.scan_downloads().unwrap();
 
     assert_eq!(found, vec![accepted]);
+}
+
+#[test]
+fn preflight_reports_per_file_issues_without_exposing_values() -> Result<()> {
+    let root = TestDirectory::new("preflight");
+    let downloads = root.join("downloads");
+    fs::create_dir(&downloads)?;
+    fs::write(
+        downloads.join("Home.conf"),
+        format!("{}\n[Peer]\nPublicKey = AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\nEndpoint = other.example:51820\n", valid_config()),
+    )?;
+    fs::write(downloads.join("home.conf"), valid_config())?;
+    fs::write(
+        downloads.join("hook.conf"),
+        format!("{}\nPostUp = secret-command\n", valid_config()),
+    )?;
+    fs::write(
+        downloads.join("key.conf"),
+        "[Interface]\nPrivateKey = secret-value\n",
+    )?;
+    fs::write(downloads.join("encoding.conf"), [0xff])?;
+
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&["home".to_string()])?;
+    assert_eq!(candidates.len(), 5);
+    let candidate = |name| {
+        candidates
+            .iter()
+            .find(|entry| entry.path == downloads.join(name))
+            .expect("candidate present")
+    };
+    let preview = candidate("Home.conf").preview.as_ref().unwrap();
+    assert_eq!(preview.address.as_deref(), Some("10.0.0.2/32"));
+    assert_eq!(preview.allowed_ips.as_deref(), Some("0.0.0.0/0, ::/0"));
+    assert!(candidate("Home.conf").display.starts_with("Home.conf ("));
+    assert_eq!(preview.endpoint.as_deref(), Some("vpn.example.test:51820"));
+    for (name, reason) in [
+        ("home.conf", "Already installed"),
+        ("hook.conf", "hook"),
+        ("key.conf", "canonical WireGuard key"),
+        ("encoding.conf", "UTF-8"),
+    ] {
+        assert!(candidate(name)
+            .preview
+            .as_ref()
+            .err()
+            .unwrap()
+            .contains(reason));
+    }
+    let report = format!("{candidates:?}");
+    for value in [
+        "secret-command",
+        "secret-value",
+        "AQEBAQEBAQEB",
+        "vpn.example.test",
+        "digest",
+    ] {
+        assert!(!report.contains(value));
+    }
+    Ok(())
+}
+
+#[test]
+fn import_revalidates_files_changed_after_preflight() -> Result<()> {
+    let root = TestDirectory::new("preflight-change");
+    let downloads = root.join("downloads");
+    let target = root.join("wireguard");
+    fs::create_dir(&downloads)?;
+    let path = downloads.join("wg0.conf");
+    fs::write(&path, valid_config())?;
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&[])?;
+    assert!(candidates[0].preview.is_ok());
+    fs::write(&path, format!("{}\nPreDown = command\n", valid_config()))?;
+    let report = downloader.import_candidates(&candidates, &target)?;
+    assert!(report.failures[0].error.contains("hook"));
+    assert!(!target.join("wg0.conf").exists());
+    Ok(())
+}
+
+#[test]
+fn import_rejects_even_valid_same_size_changes_until_rescanned() -> Result<()> {
+    let root = TestDirectory::new("preflight-swap");
+    let downloads = root.join("downloads");
+    let target = root.join("wireguard");
+    fs::create_dir(&downloads)?;
+    let path = downloads.join("wg0.conf");
+    fs::write(&path, valid_config())?;
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&[])?;
+    let changed = valid_config().replace("1.1.1.1", "8.8.8.8");
+    fs::write(&path, &changed)?;
+    let report = downloader.import_candidates(&candidates, &target)?;
+    assert!(report.imported.is_empty());
+    assert!(report.failures[0].error.contains("Rescan"));
+    assert!(!target.join("wg0.conf").exists());
+    let refreshed = downloader.scan_for_import(&[])?;
+    let report = downloader.import_candidates(&refreshed, &target)?;
+    assert_eq!(report.imported, vec!["wg0.conf"]);
+    assert_eq!(fs::read_to_string(target.join("wg0.conf"))?, changed);
+    Ok(())
+}
+
+#[test]
+fn import_leaves_a_target_created_after_preflight_untouched() -> Result<()> {
+    let root = TestDirectory::new("preflight-conflict");
+    let downloads = root.join("downloads");
+    let target = root.join("wireguard");
+    fs::create_dir(&downloads)?;
+    fs::create_dir(&target)?;
+    fs::write(downloads.join("wg0.conf"), valid_config())?;
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&[])?;
+    fs::write(target.join("wg0.conf"), "newly installed")?;
+    let report = downloader.import_candidates(&candidates, &target)?;
+    assert!(report.imported.is_empty());
+    assert_eq!(report.failures[0].path, downloads.join("wg0.conf"));
+    assert_eq!(
+        fs::read_to_string(target.join("wg0.conf"))?,
+        "newly installed"
+    );
+    Ok(())
+}
+
+#[test]
+fn batch_import_never_accepts_blocked_files() -> Result<()> {
+    let root = TestDirectory::new("preflight-blocked");
+    let downloads = root.join("downloads");
+    let target = root.join("wireguard");
+    fs::create_dir(&downloads)?;
+    for filename in ["installed.conf", "ready.conf"] {
+        fs::write(downloads.join(filename), valid_config())?;
+    }
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&["installed".to_string()])?;
+    let report = downloader.import_candidates(&candidates, &target)?;
+    assert_eq!(report.imported, vec!["ready.conf"]);
+    assert_eq!(report.failures.len(), 1);
+    assert!(report
+        .failures
+        .iter()
+        .all(|failure| failure.error.contains("Rescan")));
+    assert!(!target.join("installed.conf").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn only_actual_import_tightens_source_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TestDirectory::new("preflight-read-only");
+    let downloads = root.join("downloads");
+    fs::create_dir(&downloads)?;
+    let path = downloads.join("wg0.conf");
+    let unrelated = downloads.join("other.conf");
+    fs::write(&path, valid_config())?;
+    fs::write(&unrelated, "unrelated settings")?;
+    for file in [&path, &unrelated] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+    }
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    assert_eq!(downloader.scan_for_import(&[])?.len(), 2);
+    for file in [&path, &unrelated] {
+        assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o644);
+    }
+    downloader.import_config(&path, &root.join("wireguard"))?;
+    assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
 }
 
 #[test]
@@ -409,9 +584,15 @@ fn direct_import_rejects_hard_linked_private_key_files() -> Result<()> {
     fs::write(&original, valid_config())?;
     fs::hard_link(&original, &linked)?;
 
-    let error = ConfigDownloader::with_downloads_dir(&downloads)
-        .import_config(&linked, &target)
-        .unwrap_err();
+    let downloader = ConfigDownloader::with_downloads_dir(&downloads);
+    let candidates = downloader.scan_for_import(&[])?;
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|candidate| candidate
+        .preview
+        .as_ref()
+        .err()
+        .is_some_and(|issue| issue.contains("multiple hard links"))));
+    let error = downloader.import_config(&linked, &target).unwrap_err();
     assert!(error.to_string().contains("multiple hard links"));
     assert!(!target.join("linked.conf").exists());
     Ok(())

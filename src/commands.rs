@@ -273,20 +273,7 @@ impl CommandExecutor {
                 ),
             )?;
 
-            // `link(2)` (via `ln`) is the portable no-clobber primitive available across the
-            // privilege boundary: it atomically creates `target` and returns EEXIST instead of
-            // replacing an existing configuration. Both paths share a directory, so this cannot
-            // cross filesystems.
-            let mut publish = Self::privileged_command("ln")?;
-            publish.arg("--").arg(&temp).arg(target);
-            Self::run_command(
-                publish,
-                &format!(
-                    "atomically install WireGuard configuration `{}`",
-                    target.display()
-                ),
-            )?;
-
+            Self::publish_config(Self::privileged_command("ln")?, &temp, target)?;
             Self::remove_temporary_file(&temp)?;
             Ok(())
         })();
@@ -301,6 +288,21 @@ impl CommandExecutor {
             };
         }
 
+        Ok(())
+    }
+
+    fn publish_config(mut link: Command, temp: &Path, target: &Path) -> Result<()> {
+        // Publish via a same-directory hard link without replacing any target.
+        // -T also rejects an existing directory (or symlink to one), otherwise
+        // ln would create a hidden file inside it and report success.
+        link.args(["-T", "--"]).arg(temp).arg(target);
+        Self::run_command(
+            link,
+            &format!(
+                "atomically install WireGuard configuration `{}`",
+                target.display()
+            ),
+        )?;
         Ok(())
     }
 
@@ -1053,6 +1055,29 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn config_publication_never_replaces_files_or_links_into_directories() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = std::env::temp_dir().join(format!("wg-tui-publish-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let temp = root.join(".source");
+        let target = root.join("wg0.conf");
+        let directory = root.join("wg1.conf");
+        let link = root.join("wg2.conf");
+        fs::write(&temp, "test content").unwrap();
+        fs::create_dir(&directory).unwrap();
+        symlink(&directory, &link).unwrap();
+        let publish =
+            |target: &Path| CommandExecutor::publish_config(Command::new("ln"), &temp, target);
+        publish(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "test content");
+        for existing in [&target, &directory, &link] {
+            assert!(publish(existing).is_err());
+        }
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn resolves_only_simple_names_to_trusted_absolute_paths() {

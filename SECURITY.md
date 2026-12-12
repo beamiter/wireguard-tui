@@ -63,7 +63,11 @@ grep -Ein -- '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' profile
 
 An empty grep result is not proof that a configuration is safe. Review the complete file, its origin, ownership, permissions, routes, DNS, and endpoint.
 
-Version 0.4 rejects import candidates containing any of the four hook directives above, validates their minimum client structure, and summarizes batch failures. It installs validated bytes as root with mode `0600`, without asking a privileged process to reopen the original Downloads path and without replacing an existing target. Before every `wg-quick` action, an installed config must be a root-owned regular file with mode `0400` or `0600`, beneath root-owned ancestors that are not writable by group or other users. These controls are defense in depth rather than a sandbox; future syntax not recognized by the validator remains part of the trust boundary. Never approve an import solely because it passed application checks.
+The import view reads eligible files without changing their permissions. It checks client structure, rejects the four hook directives above and shows a limited preview. Only the interface address and the first peer's endpoint and allowed IPs are shown. This preview does not cover other peers, DNS or every routing option.
+
+When you confirm an import, the application reads and validates the file again and compares its SHA-256 digest with the preview. This comparison detects changes since the scan. It cannot authenticate the file's origin. For a selected file that passes these checks, the application restricts group or other access to the source if necessary. It installs validated bytes as root with mode `0600`, without asking a privileged process to reopen the original Downloads path and without replacing an existing target.
+
+Before every `wg-quick` action, an installed config must be a root-owned regular file with mode `0400` or `0600`, beneath root-owned ancestors that are not writable by group or other users. These controls are defense in depth rather than a sandbox; future syntax not recognized by the validator remains part of the trust boundary. Never approve an import solely because it passed application checks.
 
 ## Privilege boundary
 

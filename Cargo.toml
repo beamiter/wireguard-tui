@@ -29,6 +29,7 @@ directories = "5"
 libc = "0.2"
 ratatui = { version = "0.28", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 toml = "0.8"

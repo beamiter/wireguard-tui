@@ -3,6 +3,7 @@ use crate::app::{
     Screen,
 };
 use crate::config::{parse_cidr_list_input, validate_endpoint, ConfigDetails, ProxyMode};
+use crate::import::ImportState;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
@@ -389,10 +390,14 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let search_filter = app.search_query.trim();
-    let items: Vec<ListItem> = visible
-        .iter()
-        .filter_map(|index| app.servers.get(*index))
-        .map(|server| {
+    draw_windowed_list(
+        frame,
+        list_area,
+        list_block,
+        visible.len(),
+        app.selected_index,
+        |index| {
+            let server = &app.servers[visible[index]];
             let is_connecting = matches!(
                 &app.connection,
                 ConnectionState::Connecting(active) | ConnectionState::Disconnecting(active)
@@ -430,10 +435,25 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
                 spans.push(Span::styled(badge, style));
             }
             ListItem::new(Line::from(spans))
-        })
-        .collect();
+        },
+    );
+}
 
-    let list = List::new(items)
+// Build just the visible rows, even when a spinner updates every frame.
+fn draw_windowed_list(
+    frame: &mut Frame,
+    list_area: Rect,
+    list_block: Block<'static>,
+    count: usize,
+    selected: usize,
+    row: impl FnMut(usize) -> ListItem<'static>,
+) {
+    let viewport_rows = list_area.height.saturating_sub(2) as usize;
+    let start = selected
+        .saturating_sub(viewport_rows / 2)
+        .min(count.saturating_sub(viewport_rows));
+    let end = (start + viewport_rows).min(count);
+    let list = List::new((start..end).map(row))
         .block(list_block)
         .highlight_symbol("▸ ")
         .highlight_style(
@@ -442,12 +462,11 @@ fn draw_server_list(frame: &mut Frame, area: Rect, app: &App) {
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         );
-    let mut state = ListState::default().with_selected(Some(app.selected_index));
+    let mut state = ListState::default().with_selected(Some(selected - start));
     frame.render_stateful_widget(list, list_area, &mut state);
 
-    let viewport_rows = list_area.height.saturating_sub(2) as usize;
-    if visible.len() > viewport_rows {
-        let mut scrollbar_state = ScrollbarState::new(visible.len()).position(app.selected_index);
+    if count > viewport_rows {
+        let mut scrollbar_state = ScrollbarState::new(count).position(selected);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .thumb_symbol("┃")
             .track_symbol(Some("│"))
@@ -800,29 +819,43 @@ fn draw_download(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
-    if app.import_configs.is_empty() {
+    let imports = &app.imports;
+    if app.scanning_imports() || app.import_scan_error.is_some() || imports.rows.is_empty() {
+        let (heading, color, detail) = if app.scanning_imports() {
+            (
+                format!(
+                    "{} Checking files in Downloads…",
+                    spinner_glyph(app.spinner_frame)
+                ),
+                ACCENT,
+                "Checking names, file types and configuration contents.".to_string(),
+            )
+        } else if let Some(error) = &app.import_scan_error {
+            (
+                "Could not scan Downloads".to_string(),
+                DANGER,
+                sanitize_for_terminal(error),
+            )
+        } else {
+            (
+                "No .conf files found for import".to_string(),
+                WARNING,
+                "Use a regular file with a valid interface name, up to 64 KiB.".to_string(),
+            )
+        };
         let empty = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "No safe WireGuard configs found",
-                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                heading,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-            Line::from(vec![
-                Span::styled("Scanned: ", Style::default().fg(LABEL)),
-                Span::styled(
-                    sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string()),
-                    Style::default().fg(ACCENT),
-                ),
-            ]),
+            Line::from(Span::styled(detail, Style::default().fg(TEXT))),
             Line::from(""),
-            Line::from(vec![
-                Span::raw("Press "),
-                keycap("o"),
-                Span::raw(" for download instructions or "),
-                keycap("r"),
-                Span::raw(" to scan again."),
-            ]),
+            Line::from(Span::styled(
+                sanitize_for_terminal(&app.downloader.downloads_dir().display().to_string()),
+                Style::default().fg(LABEL),
+            )),
         ])
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
@@ -831,72 +864,94 @@ fn draw_import(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let items: Vec<ListItem> = app
-        .import_configs
+    let sections = Layout::vertical([Constraint::Min(5), Constraint::Length(6)]).split(area);
+    let count = imports.rows.len();
+    let checked = imports.rows.iter().filter(|row| row.checked()).count();
+    let blocked = imports
+        .rows
         .iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let checked = app.import_checked.get(index).copied().unwrap_or(false);
-            let (checkbox, box_color, text_color) = if checked {
-                ("☑", SUCCESS, TEXT)
-            } else {
-                ("☐", MUTED, LABEL)
+        .filter(|row| matches!(row.state(), ImportState::Blocked(_)))
+        .count();
+    let title = format!(" Import · {count} found · {checked} selected · {blocked} blocked ");
+    draw_windowed_list(
+        frame,
+        sections[0],
+        panel_block(title, true),
+        count,
+        imports.selected,
+        |index| {
+            let row = &imports.rows[index];
+            let (mark, label, color) = match row.state() {
+                ImportState::Blocked(_) => ("–", "Blocked", WARNING),
+                ImportState::Imported => ("✓", "Imported", SUCCESS),
+                ImportState::Failed(_) => (if row.checked() { "☑" } else { "☐" }, "Failed", DANGER),
+                ImportState::Ready(_) if row.checked() => ("☑", "Ready", SUCCESS),
+                ImportState::Ready(_) => ("☐", "Ready", LABEL),
             };
-            let display = app.import_display.get(index).cloned().unwrap_or_else(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {checkbox} "), Style::default().fg(box_color)),
+                Span::styled(format!(" {mark} {label:<9}"), Style::default().fg(color)),
                 Span::styled(
-                    sanitize_for_terminal(&display),
-                    Style::default().fg(text_color),
+                    sanitize_for_terminal(&row.candidate.display),
+                    Style::default().fg(TEXT),
                 ),
             ]))
-        })
-        .collect();
-    let selected_count = app
-        .import_checked
-        .iter()
-        .filter(|checked| **checked)
-        .count();
-    let title = format!(
-        " Import ({} found · {selected_count} selected) ",
-        app.import_configs.len()
+        },
     );
-    let list = List::new(items)
-        .block(panel_block(title, true))
-        .highlight_symbol("▸ ")
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        );
-    let mut state = ListState::default().with_selected(Some(app.import_selected));
-    frame.render_stateful_widget(list, area, &mut state);
 
-    let viewport_rows = area.height.saturating_sub(2) as usize;
-    if app.import_configs.len() > viewport_rows {
-        let mut scrollbar_state =
-            ScrollbarState::new(app.import_configs.len()).position(app.import_selected);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .thumb_symbol("┃")
-            .track_symbol(Some("│"))
-            .begin_symbol(None)
-            .end_symbol(None)
-            .style(Style::default().fg(MUTED))
-            .thumb_style(Style::default().fg(ACCENT));
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut scrollbar_state,
-        );
+    let row = &imports.rows[imports.selected];
+    let filename = row
+        .candidate
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let panel = match row.state() {
+        ImportState::Blocked(reason) => {
+            Paragraph::new(sanitize_for_terminal(reason)).style(Style::default().fg(WARNING))
+        }
+        ImportState::Failed(error) => {
+            Paragraph::new(sanitize_for_terminal(error)).style(Style::default().fg(DANGER))
+        }
+        ImportState::Imported => {
+            Paragraph::new("Installed successfully. This file will be skipped on retry.")
+                .style(Style::default().fg(SUCCESS))
+        }
+        ImportState::Ready(preview) => {
+            let mut lines = Vec::new();
+            push_aligned_detail(&mut lines, "Address", preview.address.as_deref(), TEXT);
+            push_aligned_detail(&mut lines, "Endpoint", preview.endpoint.as_deref(), ACCENT);
+            push_aligned_detail(
+                &mut lines,
+                "Allowed IPs",
+                preview.allowed_ips.as_deref(),
+                TEXT,
+            );
+            Paragraph::new(lines)
+        }
     }
+    .wrap(Wrap { trim: false });
+    let height = sections[1].height.saturating_sub(2);
+    let width = sections[1].width.saturating_sub(2);
+    let lines = panel.line_count(width);
+    let pages = lines.div_ceil(height as usize).max(1);
+    let page = imports.detail_page % pages;
+    let suffix = if pages > 1 {
+        format!(" · → more ({}/{pages})", page + 1)
+    } else {
+        String::new()
+    };
+    let scope = if matches!(row.state(), ImportState::Ready(_)) {
+        " · Interface & first peer"
+    } else {
+        ""
+    };
+    let title = format!(" {}{scope}{suffix} ", sanitize_for_terminal(&filename));
+    frame.render_widget(
+        panel
+            .block(panel_block(title, false))
+            .scroll(((page as u16).saturating_mul(height), 0)),
+        sections[1],
+    );
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
@@ -1460,7 +1515,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let nav_lines = vec![
         help_line("↑/↓, j/k", "Move / scroll"),
         help_line("g/G, Home/End", "Jump top / bottom"),
-        help_line("PgUp / PgDn", "Page server list"),
+        help_line("PgUp / PgDn", "Page servers / imports"),
         help_line("Tab / S-Tab", "Cycle main views"),
         help_line("1 / 2 / 3 / 4", "Jump to view"),
         help_line("/", "Live filter servers"),
@@ -1516,6 +1571,11 @@ fn draw_notice(frame: &mut Frame, area: Rect, app: &App) {
         ])
     } else {
         match &app.message {
+            Message::None if app.current_screen == Screen::Import && !app.imports.rows.is_empty()
+                && !app.scanning_imports() && app.import_scan_error.is_none() => Line::from(vec![
+                Span::styled(" ⚠ ", Style::default().fg(WARNING)),
+                Span::styled("Only import files from sources you trust. Existing files are never replaced.", Style::default().fg(LABEL)),
+            ]),
             Message::None => Line::from(vec![
                 Span::styled(" ● ", Style::default().fg(MUTED)),
                 Span::styled(app.message.text(), Style::default().fg(LABEL)),
@@ -1544,7 +1604,14 @@ fn draw_notice(frame: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(sanitize_for_terminal(msg), Style::default().fg(DANGER)),
-                Span::styled("  (Esc to dismiss)", Style::default().fg(MUTED)),
+                Span::styled(
+                    if app.current_screen == Screen::Main && !app.search_active && app.endpoint_editor.is_none() {
+                        "  (Esc to dismiss)"
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(MUTED),
+                ),
             ]),
         }
     };
@@ -1647,7 +1714,11 @@ fn draw_shortcuts(frame: &mut Frame, area: Rect, app: &App) {
                 push_shortcut(&mut spans, "Esc", "back", LABEL);
                 push_shortcut(&mut spans, "q", "quit", MUTED);
             }
-            Screen::Import if app.import_configs.is_empty() => {
+            Screen::Import if app.scanning_imports() => {
+                push_shortcut(&mut spans, "Esc", "back", LABEL);
+                push_shortcut(&mut spans, "q", "quit", MUTED);
+            }
+            Screen::Import if app.imports.rows.is_empty() || app.import_scan_error.is_some() => {
                 push_shortcut(&mut spans, "r", "rescan", ACCENT);
                 push_shortcut(&mut spans, "o", "download guide", ACCENT);
                 push_shortcut(&mut spans, "Esc", "back", LABEL);
@@ -1995,6 +2066,65 @@ mod tests {
             })
             .expect("render details");
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn import_page_previews_files_and_explains_blocked_rows_at_minimum_size() {
+        use crate::download::ImportCandidate;
+        let mut app = App::for_test();
+        app.current_screen = Screen::Import;
+        let mut blocked = ImportCandidate::sample("bad");
+        blocked.preview = Err("Unsupported key\u{1b} on line 3".into());
+        app.imports
+            .replace(vec![ImportCandidate::sample("good"), blocked]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut render = |app: &App| {
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = render(&app);
+        assert!(text.contains("2 found · 1 selected · 1 blocked"));
+        assert!(text.contains("vpn.example.test:51820"));
+        assert!(text.contains("10.0.0.2/32"));
+        assert!(text.contains("0.0.0.0/0, ::/0"));
+        assert!(text.contains("Space toggle"));
+        app.imports.move_by(1);
+        let text = render(&app);
+        assert!(text.contains("Unsupported key� on line 3"));
+        assert!(!text.contains("vpn.example"));
+        app.import_scan_error = Some("Permission denied".into());
+        let text = render(&app);
+        assert!(text.contains("Permission denied"));
+        assert!(!text.contains("good.conf"));
+        assert!(!text.contains("Space toggle"));
+    }
+
+    #[test]
+    fn last_import_and_long_diagnostics_are_reachable_in_a_full_list() {
+        use crate::download::{ImportCandidate, ImportFailure, ImportReport};
+        let mut app = App::for_test();
+        app.current_screen = Screen::Import;
+        app.imports.replace(
+            (0..256)
+                .map(|i| ImportCandidate::sample(&format!("wg{i}")))
+                .collect(),
+        );
+        app.imports.apply_report(&ImportReport {
+            imported: vec![],
+            failures: vec![ImportFailure {
+                path: app.imports.rows[255].candidate.path.clone(),
+                error: format!("{}specific cause", "detail ".repeat(48)),
+            }],
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("wg255.conf"));
+        assert!(!text.contains("wg0.conf"));
+        assert!(text.contains("→ more (1/2)"));
+        app.imports.detail_page = 1;
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("specific cause"));
     }
 
     #[test]

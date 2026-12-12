@@ -2,6 +2,7 @@ use crate::commands::CommandExecutor;
 use crate::config::{validate_interface_name, validate_wireguard_client_config_for_import};
 use anyhow::{anyhow, bail, Context, Result};
 use directories::UserDirs;
+use ring::digest::{digest, SHA256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -15,6 +16,31 @@ pub const MAX_WIREGUARD_CONFIG_SIZE: u64 = 64 * 1024;
 pub const MAX_DISCOVERED_CONFIGS: usize = 256;
 const MAX_DOWNLOAD_DIRECTORY_ENTRIES: usize = 4096;
 const DOWNLOAD_URL: &str = "https://tools.strongvpn.asia/share/strong-wg/strong-wg.html";
+
+/// Keep only a preview and a content fingerprint between scan and import.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportCandidate {
+    pub path: PathBuf,
+    pub display: String,
+    pub preview: Result<ImportPreview, String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportPreview {
+    pub digest: [u8; 32],
+    pub address: Option<String>,
+    pub endpoint: Option<String>,
+    pub allowed_ips: Option<String>,
+}
+
+impl std::fmt::Debug for ImportCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportCandidate")
+            .field("path", &self.path)
+            .field("issue", &self.preview.as_ref().err())
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportFailure {
@@ -68,17 +94,16 @@ impl ConfigDownloader {
         CommandExecutor::open_url(&self.download_url).context("Failed to open the download URL")
     }
 
-    /// Scan the download directory for safe regular-file candidates. Content
-    /// is validated again immediately before import, where failures can be
-    /// reported to the user rather than silently hidden.
+    /// Discover regular-file candidates by name and size without reading their content.
     pub fn scan_downloads(&self) -> Result<Vec<PathBuf>> {
         let mut configs: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
 
-        if !self.downloads_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        for (index, entry) in fs::read_dir(&self.downloads_dir)?.enumerate() {
+        let entries = match fs::read_dir(&self.downloads_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        for (index, entry) in entries.enumerate() {
             if index >= MAX_DOWNLOAD_DIRECTORY_ENTRIES {
                 bail!(
                     "Downloads directory exceeds the {MAX_DOWNLOAD_DIRECTORY_ENTRIES} entry scan limit"
@@ -112,66 +137,123 @@ impl ConfigDownloader {
         Ok(configs.into_iter().map(|(_, path)| path).collect())
     }
 
-    /// Validate and import one configuration. Only the already-read immutable
-    /// bytes cross the privilege boundary; the privileged installer never
-    /// opens a path controlled by the Downloads directory.
-    pub fn import_config(&self, source_path: &Path, target_dir: &Path) -> Result<String> {
-        let (interface_name, filename) = validated_filename(source_path)?;
-        validate_interface_name(&interface_name)?;
-
-        let metadata = fs::symlink_metadata(source_path)
-            .with_context(|| format!("Failed to inspect {}", source_path.display()))?;
-        if !metadata.file_type().is_file() {
-            bail!("Source is not a regular file: {}", source_path.display());
-        }
-        if metadata.len() > MAX_WIREGUARD_CONFIG_SIZE {
-            bail!("WireGuard configuration exceeds the {MAX_WIREGUARD_CONFIG_SIZE} byte limit");
-        }
-
-        let contents = read_limited(source_path, &metadata)?;
-        let config_text = std::str::from_utf8(&contents)
-            .context("WireGuard configuration must be valid UTF-8")?;
-        validate_wireguard_client_config_for_import(config_text)?;
-
-        // The filename and interface were validated before constructing the
-        // target, so this join cannot escape target_dir or inject an option.
-        let target_path = target_dir.join(&filename);
-        CommandExecutor::install_config(&contents, &target_path)
-            .with_context(|| format!("Failed to install {filename}"))?;
-
-        Ok(filename)
+    /// Check each candidate without modifying it. The installed names are a
+    /// snapshot, so the installer must still reject existing targets.
+    pub fn scan_for_import(&self, installed: &[String]) -> Result<Vec<ImportCandidate>> {
+        let installed: HashSet<_> = installed.iter().map(String::as_str).collect();
+        Ok(self
+            .scan_downloads()?
+            .into_iter()
+            .map(|path| Self::preflight(path, &installed))
+            .collect())
     }
 
-    /// Import every selected file and retain both successes and per-file
-    /// failures. A bad file no longer hides the outcome of the rest of a batch.
-    pub fn import_configs(
+    fn preflight(path: PathBuf, installed: &HashSet<&str>) -> ImportCandidate {
+        let result = validated_filename(&path).and_then(|(name, _)| {
+            if installed.contains(name) {
+                bail!("Already installed. Existing configurations cannot be overwritten.");
+            }
+            read_validated(&path)
+        });
+        ImportCandidate {
+            display: Self::format_config_info(&path),
+            path,
+            preview: result
+                .map(|source| source.preview)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Revalidate the exact bytes approved in the preview. Only these immutable
+    /// bytes cross the privilege boundary, never the Downloads path.
+    fn import_candidate(&self, candidate: &ImportCandidate, target_dir: &Path) -> Result<String> {
+        let expected = candidate
+            .preview
+            .as_ref()
+            .map_err(|issue| anyhow!("{issue} Rescan before importing."))?;
+        let (_, filename) = validated_filename(&candidate.path)?;
+        let source = read_validated(&candidate.path)
+            .context("Cannot revalidate the file. Rescan before importing.")?;
+        if expected.digest != source.preview.digest {
+            bail!("File changed after preview. Rescan before importing.");
+        }
+
+        // Restrict only the selected, verified file, using its original descriptor.
+        #[cfg(unix)]
+        {
+            let metadata = source.file.metadata()?;
+            if metadata.nlink() != 1 || metadata.uid() != unsafe { libc::geteuid() } {
+                bail!("Source ownership or links changed. Rescan before importing.");
+            }
+            if metadata.mode() & 0o077 != 0 {
+                source
+                    .file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .context("Refusing to import a private-key file that could not be secured")?;
+            }
+        }
+
+        let target_path = target_dir.join(filename);
+        CommandExecutor::install_config(&source.contents, &target_path)
+            .with_context(|| format!("Failed to install {filename}"))?;
+
+        Ok(filename.to_owned())
+    }
+
+    /// Attempt all selected candidates, retaining individual failures for retry.
+    pub fn import_candidates(
         &self,
-        source_paths: &[PathBuf],
+        selected: &[ImportCandidate],
         target_dir: &Path,
     ) -> Result<ImportReport> {
         let mut report = ImportReport::default();
         let mut selected_targets = HashSet::new();
 
-        for source_path in source_paths {
-            if let Ok((_, filename)) = validated_filename(source_path) {
-                if !selected_targets.insert(filename) {
-                    report.failures.push(ImportFailure {
-                        path: source_path.clone(),
-                        error: "Duplicate target interface was ignored".to_string(),
-                    });
-                    continue;
-                }
+        for candidate in selected {
+            if candidate
+                .path
+                .file_name()
+                .is_some_and(|name| !selected_targets.insert(name))
+            {
+                report.failures.push(ImportFailure {
+                    path: candidate.path.clone(),
+                    error: "Duplicate target interface was ignored".to_string(),
+                });
+                continue;
             }
-            match self.import_config(source_path, target_dir) {
+            match self.import_candidate(candidate, target_dir) {
                 Ok(filename) => report.imported.push(filename),
                 Err(error) => report.failures.push(ImportFailure {
-                    path: source_path.clone(),
+                    path: candidate.path.clone(),
                     error: format!("{error:#}"),
                 }),
             }
         }
 
         Ok(report)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn import_config(&self, source_path: &Path, target_dir: &Path) -> Result<String> {
+        let candidate = Self::preflight(source_path.to_owned(), &HashSet::new());
+        self.import_candidate(&candidate, target_dir)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn import_configs(
+        &self,
+        source_paths: &[PathBuf],
+        target_dir: &Path,
+    ) -> Result<ImportReport> {
+        let installed = HashSet::new();
+        let candidates: Vec<_> = source_paths
+            .iter()
+            .cloned()
+            .map(|path| Self::preflight(path, &installed))
+            .collect();
+        self.import_candidates(&candidates, target_dir)
     }
 
     pub fn format_config_info(path: &Path) -> String {
@@ -215,7 +297,7 @@ impl Default for ConfigDownloader {
     }
 }
 
-fn validated_filename(path: &Path) -> Result<(String, String)> {
+fn validated_filename(path: &Path) -> Result<(&str, &str)> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -235,10 +317,44 @@ fn validated_filename(path: &Path) -> Result<(String, String)> {
         .ok_or_else(|| anyhow!("Configuration filename has no valid interface name"))?;
     validate_interface_name(interface_name)?;
 
-    Ok((interface_name.to_string(), filename.to_string()))
+    Ok((interface_name, filename))
 }
 
-fn read_limited(path: &Path, expected_metadata: &fs::Metadata) -> Result<Vec<u8>> {
+struct ValidatedSource {
+    file: fs::File,
+    contents: Vec<u8>,
+    preview: ImportPreview,
+}
+
+fn read_validated(path: &Path) -> Result<ValidatedSource> {
+    let (file, contents) = read_limited(path)?;
+    let config_text =
+        std::str::from_utf8(&contents).context("WireGuard configuration must be valid UTF-8")?;
+    let details = validate_wireguard_client_config_for_import(config_text)?;
+    let mut fingerprint = [0; 32];
+    fingerprint.copy_from_slice(digest(&SHA256, &contents).as_ref());
+    Ok(ValidatedSource {
+        file,
+        contents,
+        preview: ImportPreview {
+            digest: fingerprint,
+            address: details.interface_address,
+            endpoint: details.endpoint,
+            allowed_ips: details.allowed_ips,
+        },
+    })
+}
+
+fn read_limited(path: &Path) -> Result<(fs::File, Vec<u8>)> {
+    let expected_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {}", path.display()))?;
+    if !expected_metadata.file_type().is_file() {
+        bail!("Source is not a regular file: {}", path.display());
+    }
+    if expected_metadata.len() > MAX_WIREGUARD_CONFIG_SIZE {
+        bail!("WireGuard configuration exceeds the {MAX_WIREGUARD_CONFIG_SIZE} byte limit");
+    }
+
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -280,21 +396,6 @@ fn read_limited(path: &Path, expected_metadata: &fs::Metadata) -> Result<Vec<u8>
         }
     }
 
-    #[cfg(unix)]
-    if opened_metadata.mode() & 0o077 != 0 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| {
-                format!(
-                    "Refusing to import a group/world-readable private-key file that could not be secured: {}",
-                    path.display()
-                )
-            })?;
-    }
-
-    let before_read = file
-        .metadata()
-        .with_context(|| format!("Failed to inspect configuration {}", path.display()))?;
-
     let mut contents = Vec::new();
     (&file)
         .take(MAX_WIREGUARD_CONFIG_SIZE + 1)
@@ -314,13 +415,13 @@ fn read_limited(path: &Path, expected_metadata: &fs::Metadata) -> Result<Vec<u8>
 
     #[cfg(unix)]
     {
-        let stable_metadata = before_read.dev() == after_read.dev()
-            && before_read.ino() == after_read.ino()
-            && before_read.len() == after_read.len()
-            && before_read.mtime() == after_read.mtime()
-            && before_read.mtime_nsec() == after_read.mtime_nsec()
-            && before_read.ctime() == after_read.ctime()
-            && before_read.ctime_nsec() == after_read.ctime_nsec();
+        let stable_metadata = opened_metadata.dev() == after_read.dev()
+            && opened_metadata.ino() == after_read.ino()
+            && opened_metadata.len() == after_read.len()
+            && opened_metadata.mtime() == after_read.mtime()
+            && opened_metadata.mtime_nsec() == after_read.mtime_nsec()
+            && opened_metadata.ctime() == after_read.ctime()
+            && opened_metadata.ctime_nsec() == after_read.ctime_nsec();
         if !stable_metadata {
             bail!("Source changed while it was being read: {}", path.display());
         }
@@ -338,7 +439,7 @@ fn read_limited(path: &Path, expected_metadata: &fs::Metadata) -> Result<Vec<u8>
         }
     }
 
-    Ok(contents)
+    Ok((file, contents))
 }
 
 #[cfg(test)]

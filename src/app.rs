@@ -3,14 +3,14 @@ use crate::config::{
     parse_cidr_list_input, validate_endpoint, AppConfig, ConfigDetails, ConfigManager, ProxyConfig,
     ProxyMode,
 };
-use crate::download::{ConfigDownloader, ImportReport};
+use crate::download::{ConfigDownloader, ImportCandidate, ImportReport};
+use crate::import::ImportList;
 use crate::proxy::{
     ApplyRoutingReport, ChinaIpDatabase, ChinaIpSummary, ProxyRouter, RoutingRuntimeState,
 };
 use crate::vpn::{VpnManager, VpnStatus};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -21,6 +21,7 @@ const DETAILS_DEBOUNCE: Duration = Duration::from_millis(120);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const MAX_ENDPOINT_INPUT_BYTES: usize = 512;
 const MAX_CIDR_INPUT_BYTES: usize = 16 * 1024;
+const MAX_SEARCH_INPUT_BYTES: usize = 256;
 const TRAFFIC_HISTORY_LEN: usize = 32;
 pub const PROXY_SETTINGS_ITEMS: usize = 5;
 
@@ -173,6 +174,33 @@ impl CidrListField {
             }
         }
     }
+}
+
+// Editors use ASCII byte offsets. Validate the entire edit before changing
+// either the value or cursor, so a bad paste never leaves a valid prefix.
+fn paste_editor_text(
+    value: &mut String,
+    cursor: &mut usize,
+    text: &str,
+    limit: usize,
+    valid: impl FnOnce(&str) -> bool,
+) -> bool {
+    if text.len() > limit.saturating_sub(value.len())
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return false;
+    }
+
+    let mut updated = value.clone();
+    updated.insert_str(*cursor, text);
+    if !valid(&updated) {
+        return false;
+    }
+    *value = updated;
+    *cursor += text.len();
+    true
 }
 
 pub struct CidrListEditor {
@@ -461,10 +489,9 @@ pub struct App {
     pub status_error: Option<String>,
     pub current_ip: Option<String>,
     pub message: Message,
-    pub import_configs: Vec<PathBuf>,
-    pub import_display: Vec<String>,
-    pub import_selected: usize,
-    pub import_checked: Vec<bool>,
+    pub imports: ImportList,
+    pub import_scan_error: Option<String>,
+    import_scan: Option<JoinHandle<Result<Vec<ImportCandidate>>>>,
     pub selected_details: Option<ConfigDetails>,
     pub selected_details_error: Option<String>,
     pub details_loading: bool,
@@ -513,8 +540,6 @@ impl App {
             Self::initial_connection(&servers),
             ProxyRouter::inspect_runtime_state()
         );
-        let status_stale = status_error.is_some();
-
         let initial_message = if !CommandExecutor::check_wireguard_installed().unwrap_or(false) {
             Message::Error(
                 "WireGuard tools are not installed; install wg and wg-quick before connecting"
@@ -526,48 +551,83 @@ impl App {
             Message::None
         };
 
-        let mut traffic = TrafficStats::default();
-        if connection.is_up() {
-            traffic.record_sample(&status.transfer_received, &status.transfer_sent);
+        let mut app = Self::with_config(
+            config_manager,
+            app_config,
+            china_ip_summary,
+            ConfigDownloader::new(),
+        );
+        app.servers = servers;
+        app.connection = connection;
+        app.status_stale = status_error.is_some();
+        app.status_error = status_error;
+        if app.connection.is_up() {
+            app.traffic
+                .record_sample(&status.transfer_received, &status.transfer_sent);
         }
-        let favorites: HashSet<String> = app_config.favorites.into_iter().collect();
+        app.status = status;
+        app.routing_runtime = routing_runtime;
+        app.message = initial_message;
+        app.select_connected_server();
+        app.refresh_selected_details();
+        Ok(app)
+    }
 
-        let mut app = Self {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self::with_config(
+            ConfigManager::for_test(),
+            AppConfig::default(),
+            ChinaIpSummary {
+                source: crate::proxy::ChinaIpSource::BuiltIn,
+                ipv4_count: 0,
+                ipv6_count: 0,
+            },
+            ConfigDownloader::with_downloads_dir("/dev/null/downloads"),
+        )
+    }
+
+    fn with_config(
+        config_manager: ConfigManager,
+        app_config: AppConfig,
+        china_ip_summary: ChinaIpSummary,
+        downloader: ConfigDownloader,
+    ) -> Self {
+        Self {
             current_screen: Screen::Main,
             selected_index: 0,
-            servers,
-            connection,
-            status,
-            status_stale,
-            status_error,
+            servers: Vec::new(),
+            connection: ConnectionState::Unknown,
+            status: VpnStatus::default(),
+            status_stale: false,
+            status_error: None,
             current_ip: None,
-            message: initial_message,
-            import_configs: Vec::new(),
-            import_display: Vec::new(),
-            import_selected: 0,
-            import_checked: Vec::new(),
+            message: Message::None,
+            imports: ImportList::default(),
+            import_scan_error: None,
+            import_scan: None,
             selected_details: None,
             selected_details_error: None,
             details_loading: false,
             search_query: String::new(),
             search_active: false,
-            favorites,
+            favorites: app_config.favorites.into_iter().collect(),
             favorites_only: false,
-            traffic,
+            traffic: TrafficStats::default(),
             download_scroll: 0,
             status_scroll: 0,
             pending_delete: None,
             endpoint_editor: None,
             cidr_editor: None,
             proxy_config: app_config.proxy,
-            routing_runtime,
+            routing_runtime: RoutingRuntimeState::default(),
             last_routing_report: None,
             china_ip_summary,
             proxy_selected: 0,
             proxy_dirty: false,
             spinner_frame: 0,
             config_manager,
-            downloader: ConfigDownloader::new(),
+            downloader,
             details_cache: HashMap::new(),
             pending_operation: None,
             status_task: None,
@@ -576,11 +636,7 @@ impl App {
             last_status_poll: None,
             status_poll_failed: false,
             message_time: Some(Instant::now()),
-        };
-
-        app.select_connected_server();
-        app.refresh_selected_details();
-        Ok(app)
+        }
     }
 
     async fn initial_connection(
@@ -801,12 +857,62 @@ impl App {
         self.search_active = true;
     }
 
-    pub fn push_search(&mut self, character: char) {
-        if !character.is_control() {
-            self.search_query.push(character);
-            self.selected_index = 0;
-            self.refresh_selected_details();
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.is_busy() || self.pending_delete.is_some() {
+            return;
         }
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            return;
+        }
+
+        if let Some(editor) = &mut self.endpoint_editor {
+            if paste_editor_text(
+                &mut editor.value,
+                &mut editor.cursor,
+                text,
+                MAX_ENDPOINT_INPUT_BYTES,
+                |value| validate_endpoint(value.trim(), 1).is_ok(),
+            ) {
+                self.set_info("Endpoint pasted. Press Enter to save");
+            } else {
+                self.set_info("Paste rejected. Use a valid host:port or [IPv6]:port");
+            }
+        } else if let Some(editor) = &mut self.cidr_editor {
+            if text.len() <= MAX_CIDR_INPUT_BYTES
+                && paste_editor_text(
+                    &mut editor.value,
+                    &mut editor.cursor,
+                    &text.replace("\r\n", "\n").replace(['\r', '\n'], ", "),
+                    MAX_CIDR_INPUT_BYTES,
+                    |value| parse_cidr_list_input(value).is_ok(),
+                )
+            {
+                self.set_info("CIDRs pasted. Press Enter to save");
+            } else {
+                self.set_info("Paste rejected. Check CIDR list syntax and size");
+            }
+        } else if self.current_screen == Screen::Main && self.search_active {
+            self.append_search(text);
+        }
+    }
+
+    pub fn push_search(&mut self, character: char) {
+        self.append_search(character.encode_utf8(&mut [0; 4]));
+    }
+
+    fn append_search(&mut self, text: &str) {
+        if text.len() > MAX_SEARCH_INPUT_BYTES.saturating_sub(self.search_query.len())
+            || text.chars().any(char::is_control)
+        {
+            self.set_info(format!(
+                "Use a single line of up to {MAX_SEARCH_INPUT_BYTES} bytes for search"
+            ));
+            return;
+        }
+        self.search_query.push_str(text);
+        self.selected_index = 0;
+        self.refresh_selected_details();
     }
 
     pub fn pop_search(&mut self) {
@@ -1148,79 +1254,65 @@ impl App {
             self.set_info("Wait for the current operation to finish");
             return;
         }
-
+        if self.current_screen == Screen::Import {
+            return;
+        }
         self.current_screen = Screen::Import;
-        match self.downloader.scan_downloads() {
-            Ok(configs) => {
-                let count = configs.len();
-                self.import_display = configs
-                    .iter()
-                    .map(|path| ConfigDownloader::format_config_info(path))
-                    .collect();
-                self.import_configs = configs;
-                self.import_checked = vec![true; count];
-                self.import_selected = 0;
-                if count == 0 {
-                    self.set_info(format!(
-                        "No safe .conf files found in {}",
-                        self.downloader.downloads_dir().display()
-                    ));
-                } else {
-                    self.set_info(format!("Found {count} configuration file(s)"));
-                }
-            }
+        // A tab switch must not discard the diagnostics from the last batch.
+        if !self.imports.has_failures() {
+            self.rescan_imports();
+        }
+    }
+
+    pub fn scanning_imports(&self) -> bool {
+        self.import_scan.is_some()
+    }
+
+    pub fn rescan_imports(&mut self) {
+        if self.is_busy() || self.scanning_imports() {
+            return;
+        }
+        self.dismiss_message();
+        self.import_scan_error = None;
+        let downloader = self.downloader.clone();
+        let installed = self.servers.clone();
+        self.import_scan = Some(tokio::task::spawn_blocking(move || {
+            downloader.scan_for_import(&installed)
+        }));
+    }
+
+    async fn finish_import_scan(&mut self) {
+        if !self
+            .import_scan
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            return;
+        }
+        let task = self.import_scan.take().expect("scan exists");
+        let result = task
+            .await
+            .context("scan worker stopped unexpectedly")
+            .and_then(|result| result);
+        // Store the result even if the user left the tab. A completion must
+        // never change focus or replace a notification on another screen.
+        match result {
+            Ok(candidates) => self.imports.replace(candidates),
             Err(error) => {
-                self.import_configs.clear();
-                self.import_display.clear();
-                self.import_checked.clear();
-                self.set_error(format!("Unable to scan downloads: {error}"));
+                // Keep the user's choices for the next successful rescan, but
+                // hide and disable the stale list until that scan completes.
+                self.import_scan_error = Some(format!("{error:#}"));
             }
         }
-    }
-
-    pub fn handle_import_up(&mut self) {
-        self.import_selected = self.import_selected.saturating_sub(1);
-    }
-
-    pub fn handle_import_down(&mut self) {
-        self.import_selected = self
-            .import_selected
-            .saturating_add(1)
-            .min(self.import_configs.len().saturating_sub(1));
-    }
-
-    pub fn handle_import_home(&mut self) {
-        self.import_selected = 0;
-    }
-
-    pub fn handle_import_end(&mut self) {
-        self.import_selected = self.import_configs.len().saturating_sub(1);
-    }
-
-    pub fn handle_toggle_check(&mut self) {
-        if let Some(checked) = self.import_checked.get_mut(self.import_selected) {
-            *checked = !*checked;
-        }
-    }
-
-    pub fn set_all_imports(&mut self, checked: bool) {
-        self.import_checked.fill(checked);
     }
 
     pub fn handle_import_selected(&mut self) {
-        if self.is_busy() {
-            self.set_info("Another operation is already in progress");
+        if self.is_busy() || self.scanning_imports() || self.import_scan_error.is_some() {
             return;
         }
 
-        let selected_paths: Vec<_> = self
-            .import_configs
-            .iter()
-            .zip(&self.import_checked)
-            .filter_map(|(path, checked)| checked.then_some(path.clone()))
-            .collect();
-
-        if selected_paths.is_empty() {
+        let selected = self.imports.selection();
+        if selected.is_empty() {
             self.set_error("Select at least one configuration to import");
             return;
         }
@@ -1231,10 +1323,10 @@ impl App {
         let config_manager = self.config_manager.clone();
         let target_dir = self.config_manager.get_wg_config_dir().to_path_buf();
         let fallback = self.connection.clone();
-        let count = selected_paths.len();
+        let count = selected.len();
         let task = tokio::spawn(async move {
             tokio::task::spawn_blocking(move || {
-                let report = downloader.import_configs(&selected_paths, &target_dir)?;
+                let report = downloader.import_candidates(&selected, &target_dir)?;
                 let servers = config_manager
                     .list_configs()
                     .map_err(|error| format!("{error:#}"));
@@ -1763,11 +1855,19 @@ impl App {
         }
     }
 
-    pub async fn tick(&mut self) {
-        self.spinner_frame = self.spinner_frame.wrapping_add(1);
-        self.expire_notice();
+    /// Poll workers on every tick, but only redraw for visible changes.
+    pub async fn tick(&mut self) -> bool {
+        // Check before consuming results so the final frame clears the spinner.
+        let animating = self.is_busy()
+            || (self.current_screen == Screen::Main && self.details_loading)
+            || (self.current_screen == Screen::Import && self.scanning_imports());
+        if animating {
+            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        }
+        let notice_expired = self.expire_notice();
         self.finish_operation().await;
-        self.finish_status_refresh().await;
+        self.finish_import_scan().await;
+        let status_updated = self.finish_status_refresh().await;
         self.finish_details_refresh().await;
         self.start_details_refresh();
 
@@ -1783,19 +1883,19 @@ impl App {
         if refresh_due && self.status_task.is_none() && !self.is_busy() {
             self.start_status_refresh();
         }
+        animating || notice_expired || status_updated
     }
 
-    fn expire_notice(&mut self) {
-        if matches!(self.message, Message::Error(_)) {
-            return;
-        }
-        if !matches!(self.message, Message::None)
+    fn expire_notice(&mut self) -> bool {
+        if matches!(self.message, Message::Success(_) | Message::Info(_))
             && self
                 .message_time
                 .is_some_and(|time| time.elapsed() >= NOTICE_TTL)
         {
             self.dismiss_message();
+            return true;
         }
+        false
     }
 
     async fn finish_operation(&mut self) {
@@ -1950,29 +2050,25 @@ impl App {
             OperationOutput::Imported { report, servers } => {
                 let imported_count = report.imported.len();
                 let failure_count = report.failures.len();
-                let refresh_failed = match servers {
+                self.imports.apply_report(&report);
+                let summary = format!("Imported {imported_count} · {failure_count} failed");
+                match servers {
                     Ok(servers) => {
                         self.details_cache.clear();
                         self.replace_servers(servers);
-                        false
                     }
                     Err(error) => {
-                        self.set_error(format!("Import completed but refresh failed: {error}"));
-                        true
+                        self.set_error(format!("{summary} · Server list refresh failed: {error}"));
+                        return;
                     }
-                };
-                if !refresh_failed && failure_count == 0 {
-                    self.current_screen = Screen::Main;
+                }
+                if failure_count > 0 {
+                    self.set_error(format!("{summary} · Review failed files in Import"));
+                } else {
+                    if self.current_screen == Screen::Import && !self.imports.has_failures() {
+                        self.current_screen = Screen::Main;
+                    }
                     self.set_success(format!("Imported {imported_count} configuration(s)"));
-                } else if !refresh_failed {
-                    let sample = report
-                        .failures
-                        .first()
-                        .map(|failure| failure.error.as_str())
-                        .unwrap_or("unknown error");
-                    self.set_error(format!(
-                        "Imported {imported_count}; {failure_count} failed ({sample})"
-                    ));
                 }
             }
             OperationOutput::Refreshed(servers) => {
@@ -2088,13 +2184,13 @@ impl App {
         }
     }
 
-    async fn finish_status_refresh(&mut self) {
+    async fn finish_status_refresh(&mut self) -> bool {
         let finished = self
             .status_task
             .as_ref()
             .is_some_and(JoinHandle::is_finished);
         if !finished {
-            return;
+            return false;
         }
 
         let task = self.status_task.take().expect("status task exists");
@@ -2158,10 +2254,14 @@ impl App {
                 }
             }
         }
+        true
     }
 
     pub async fn shutdown(&mut self) {
         self.cancel_status_refresh();
+        if let Some(scan) = self.import_scan.take() {
+            scan.abort();
+        }
         if let Some(details) = self.details_task.take() {
             details.task.abort();
         }
@@ -2381,6 +2481,174 @@ mod tests {
         App, CidrListEditor, CidrListField, ConnectionState, EndpointEditor, MAX_CIDR_INPUT_BYTES,
         MAX_ENDPOINT_INPUT_BYTES,
     };
+
+    #[tokio::test]
+    async fn idle_ticks_skip_render_but_refresh_on_completion_and_notice_expiry() {
+        let mut app = App::for_test();
+        app.last_status_poll = Some(std::time::Instant::now());
+        assert!(!app.tick().await);
+        app.set_info("one-shot");
+        app.message_time = Some(std::time::Instant::now() - super::NOTICE_TTL);
+        assert!(app.tick().await);
+        assert_eq!(app.message, super::Message::None);
+        assert!(!app.tick().await);
+        app.status_task = Some(tokio::spawn(async { anyhow::bail!("probe failed") }));
+        while !app.status_task.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(app.tick().await);
+        assert!(app.status_stale);
+        assert!(!app.tick().await);
+    }
+
+    #[tokio::test]
+    async fn scan_errors_disable_stale_imports_and_do_not_change_tunnel_state() {
+        let mut app = App::for_test();
+        app.current_screen = super::Screen::Import;
+        app.connection = ConnectionState::Connected("wg0".into());
+        app.imports
+            .replace(vec![super::ImportCandidate::sample("old")]);
+        app.import_scan = Some(tokio::spawn(async { anyhow::bail!("scan denied") }));
+        app.handle_import_selected();
+        assert!(!app.is_busy());
+        assert!(app.request_quit());
+        while !app.import_scan.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        app.finish_import_scan().await;
+        assert_eq!(app.import_scan_error.as_deref(), Some("scan denied"));
+        app.handle_import_selected();
+        assert!(!app.is_busy());
+        assert!(!app.status_stale);
+        assert_eq!(app.connection.server(), Some("wg0"));
+        assert!(app.status_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn offscreen_scan_updates_only_the_import_view() {
+        let mut app = App::for_test();
+        app.import_scan = Some(tokio::spawn(async {
+            Ok(vec![super::ImportCandidate::sample("checked")])
+        }));
+        app.current_screen = super::Screen::Proxy;
+        app.set_info("proxy page");
+        while !app.import_scan.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        app.finish_import_scan().await;
+        assert_eq!(app.imports.rows.len(), 1);
+        assert_eq!(app.message.text(), "proxy page");
+        assert_eq!(app.current_screen, super::Screen::Proxy);
+    }
+
+    #[test]
+    fn import_results_survive_list_errors_and_do_not_steal_focus() {
+        use super::{ImportCandidate, ImportReport, OperationOutput, Screen};
+        use crate::download::ImportFailure;
+        let mut app = App::for_test();
+        let failed = ImportCandidate::sample("failed");
+        app.imports
+            .replace(vec![ImportCandidate::sample("done"), failed.clone()]);
+        app.current_screen = Screen::Proxy;
+        app.apply_operation_output(OperationOutput::Imported {
+            report: ImportReport {
+                imported: vec!["done.conf".into()],
+                failures: vec![ImportFailure {
+                    path: failed.path.clone(),
+                    error: "denied".into(),
+                }],
+            },
+            servers: Err("unavailable".into()),
+        });
+        assert_eq!(app.current_screen, Screen::Proxy);
+        assert!(app.message.text().contains("unavailable"));
+        app.handle_import();
+        assert!(!app.scanning_imports());
+        assert_eq!(app.imports.selection(), vec![failed]);
+        app.current_screen = Screen::Help;
+        app.apply_operation_output(OperationOutput::Imported {
+            report: ImportReport {
+                imported: vec!["failed.conf".into()],
+                failures: vec![],
+            },
+            servers: Ok(vec!["done".into(), "failed".into()]),
+        });
+        assert_eq!(app.current_screen, Screen::Help);
+        assert!(!app.imports.has_failures());
+        assert!(app.imports.selection().is_empty());
+    }
+
+    #[test]
+    fn paste_is_text_only_and_requires_a_visible_input() {
+        let mut app = App::for_test();
+        app.servers = vec!["wg0".into(), "wg1".into()];
+        app.handle_paste("d");
+        assert!(app.pending_delete.is_none());
+        app.request_delete();
+        app.handle_paste("y\r\n");
+        assert_eq!(app.pending_delete.as_deref(), Some("wg0"));
+        assert!(!app.is_busy());
+        app.cancel_delete();
+
+        app.begin_search();
+        app.push_search('W');
+        app.handle_paste("G1\r\n");
+        assert_eq!(app.selected_server(), Some("wg1"));
+        assert!(app.search_active);
+        for bad in [
+            "wg\nq",
+            "\x1b[A",
+            &"x".repeat(super::MAX_SEARCH_INPUT_BYTES),
+        ] {
+            app.handle_paste(bad);
+            assert_eq!(app.search_query, "WG1");
+        }
+        app.finish_search();
+        app.handle_paste("q");
+        assert_eq!(app.search_query, "WG1");
+    }
+
+    #[test]
+    fn endpoint_paste_validates_the_whole_edit_at_the_cursor() {
+        let mut app = App::for_test();
+        let mut editor =
+            EndpointEditor::new("wg0".into(), "[Peer]\nEndpoint = vpn.test:51820".into());
+        editor.cursor = 3;
+        app.endpoint_editor = Some(editor);
+        app.handle_paste("-east");
+        for bad in [
+            "\nq",
+            "é",
+            "!",
+            "\x1b",
+            &"x".repeat(MAX_ENDPOINT_INPUT_BYTES),
+        ] {
+            app.handle_paste(bad);
+            let editor = app.endpoint_editor.as_ref().unwrap();
+            assert_eq!(editor.value, "vpn-east.test:51820");
+            assert_eq!(editor.cursor, 8);
+        }
+        app.endpoint_editor.as_mut().unwrap().clear();
+        app.handle_paste("[2001:db8::1]:51820\n");
+        assert_eq!(app.endpoint_editor.unwrap().value, "[2001:db8::1]:51820");
+    }
+
+    #[test]
+    fn cidr_paste_accepts_multiline_lists_and_rejects_bad_batches() {
+        let mut app = App::for_test();
+        app.cidr_editor = Some(CidrListEditor::new(CidrListField::DirectCidrs, &[]));
+        app.handle_paste("192.0.2.0/24\r\n198.51.100.1\n2001:db8::/32\r");
+        for bad in [
+            ", 192.0.2.1\nbad",
+            ",\t203.0.113.1",
+            &",".repeat(MAX_CIDR_INPUT_BYTES),
+        ] {
+            app.handle_paste(bad);
+            let editor = app.cidr_editor.as_ref().unwrap();
+            assert_eq!(editor.value, "192.0.2.0/24, 198.51.100.1, 2001:db8::/32");
+            assert_eq!(editor.cursor, editor.value.len());
+        }
+    }
 
     #[test]
     fn endpoint_editor_prefills_first_peer_and_edits_at_the_cursor() {
